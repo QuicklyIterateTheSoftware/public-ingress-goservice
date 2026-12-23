@@ -93,7 +93,8 @@ protocol name, the address and the public host (with `:8443`) have to be set.
 ## Forwarding
 
 - The longest path on a segment boundary wins. A path that a service could read in another way
-  (`..`, `//`, `;`, `\`, `%2F`, `%25`, invalid UTF-8) answers 400.
+  (`..`, `//`, `;`, `\`, `%2F`, `%25`, invalid UTF-8) answers 400, and so does a query with a raw space,
+  control byte or non-ASCII byte.
 - The service gets `Host` and `X-Forwarded-Host` as `<host>:8443`, `X-Forwarded-Port: 8443`,
   `X-Forwarded-Proto: https`, `Forwarded: for="_hidden";host="<host>:8443";proto=https` and
   `X-Qits-Public-Prefix`. Client headers of these kinds are removed first, and so are `X-Qits-*` and

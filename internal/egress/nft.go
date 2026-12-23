@@ -1,9 +1,10 @@
 // Package egress makes public-ingress unable to open a connection of its own
-// (qits-3523, finding 1). At start, as root and with CAP_NET_ADMIN, the
-// process installs nftables rules in its own network namespace that drop
-// every new outbound connection, checks that they block, then gives up
-// root and every capability for good (empty bounding set, no_new_privs) and
-// executes itself again as an unprivileged user. Code that runs later, even
+// (qits-3523, finding 1). At start, as user 1001 with CAP_NET_ADMIN from the
+// binary's file capability, the process installs nftables rules in its own
+// network namespace that drop every new outbound connection, checks that they
+// block, then drops every capability it holds, sets no_new_privs and executes
+// itself again. The bounding set stays the container's: with no_new_privs and
+// no root nothing can gain a capability from it. So code that runs later, even
 // with full control of the process, cannot remove the rules: changing
 // nftables needs CAP_NET_ADMIN, which the process can never get back.
 //

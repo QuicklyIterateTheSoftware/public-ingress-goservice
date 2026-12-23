@@ -159,7 +159,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := r.URL.Path
-	if !canonical(r.URL) {
+	if !canonical(r.URL) || !plainQuery(r.URL.RawQuery) {
 		h.Stats.BadRequest()
 		http.Error(w, "400 bad request", http.StatusBadRequest)
 		return
@@ -392,6 +392,19 @@ func canonical(u *url.URL) bool {
 		return true
 	}
 	return path.Clean(trimmed) == trimmed
+}
+
+// plainQuery tells whether a raw query holds only visible ASCII. Unlike the
+// path, which is encoded anew, the query goes on as it came. HTTP/2 can carry
+// a raw space in it, and "GET /a?b c HTTP/1.1" is a request line that a
+// service may read in another way. A client writes such bytes as %XX.
+func plainQuery(q string) bool {
+	for i := 0; i < len(q); i++ {
+		if q[i] <= 0x20 || q[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // MaxResponseHeaderBytes caps the response headers of a service.

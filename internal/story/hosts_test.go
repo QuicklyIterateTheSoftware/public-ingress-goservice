@@ -536,6 +536,9 @@ func TestAVisitorBlockedOnOneHostIsServedOnAnother(t *testing.T) {
 		return res.StatusCode
 	}
 
+	// The connection first: 40 requests without one would open up to 40, and
+	// the limit of handshakes per address closes the oldest of them.
+	status(publicHost, "/none")
 	for range 40 {
 		go func() {
 			if res, err := visitor.Get("https://" + publicHost + ":" + port + "/shared/poll"); err == nil {
@@ -543,7 +546,10 @@ func TestAVisitorBlockedOnOneHostIsServedOnAnother(t *testing.T) {
 			}
 		}()
 	}
-	time.Sleep(500 * time.Millisecond)
+	for end := time.Now().Add(10 * time.Second); running.Load() < 8 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // the others have waited out the queue
 	if n := running.Load(); n != 8 {
 		t.Fatalf("the visitor's address holds %d requests on the hostile host, want 8", n)
 	}
