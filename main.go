@@ -1,18 +1,20 @@
-// Command public-ingress is the platform's one public host, <project>.public.<domain>.
-// It serves only paths that a service has claimed: the service dials the
-// public name through the internet, like any outside client, registers on the
-// public port with ALPN public-ingress/1 and its workload certificate, and each
-// public request goes down the session it opened. Every other path answers
-// 404.
+// Command public-ingress is the platform's public ingress: it serves one host
+// per project, <project>.public.<domain>, on port 8443. It serves only the
+// endpoints of the table it was handed, and each only while its service is
+// registered: the service dials its own project's host through the internet,
+// like any outside client, registers with ALPN public-ingress/1 and its
+// workload certificate, and each public request goes down the session it
+// opened. Every other path answers 404, every other host is refused.
 //
 // public-ingress is on no network a private service is on, and it opens no
-// connection of its own (qits-3523): the certificate, the claim table and the
+// connection of its own (qits-3523): the certificate, the endpoint table and the
 // trust anchors come from the deployer at deploy time, and its logs go to
 // standard output.
 package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -27,6 +29,7 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/config"
 	"qits.wohlben.eu/public-ingress-goservice/internal/egress"
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/memlimit"
 	"qits.wohlben.eu/public-ingress-goservice/internal/proxy"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
@@ -99,13 +102,22 @@ func run(log *slog.Logger) error {
 	go certs.Run(ctx.Done())
 
 	registry := routing.NewRegistry()
-	registry.SetTable(1, cfg.Claims.Granted)
-	reg := &register.Server{Registry: registry, Table: cfg.Claims, TaskID: cfg.TaskID, Log: log,
+	registry.SetTable(1, cfg.Table.Granted)
+	hosts := cfg.Table.Names()
+	reg := &register.Server{Registry: registry, Table: cfg.Table, TaskID: cfg.TaskID, Log: log,
 		FirstClaimTimeout: cfg.FirstClaimTimeout, MaxSessions: cfg.MaxSessions,
 		MaxSessionsPerPrincipal: cfg.MaxSessionsPerPrincipal,
 		MaxStreams:              2 * cfg.MaxRequests, MaxStreamsPerSession: 2 * cfg.MaxRequestsPerSession,
 		MaxStreamsPerPrincipal: 2 * cfg.MaxRequestsPerPrincipal}
-	log.Info("the claim table handed over at deploy", "version", cfg.Claims.Version, "claims", len(cfg.Claims.Claims))
+	log.Info("the endpoint table handed over at deploy", "version", cfg.Table.Version, "hosts", hosts,
+		"requestsReservedPerHost", fair.Guarantee(cfg.MaxRequests, len(hosts)))
+	if len(hosts) > cfg.MaxRequests {
+		log.Warn("more hosts than forwarded requests at once: no host has a place of its own; raise QITS_PUBLIC_MAX_REQUESTS and the memory",
+			"hosts", len(hosts), "maxRequests", cfg.MaxRequests)
+	}
+	for _, h := range uncovered(certs.Leaf(), hosts) {
+		log.Warn("the certificate does not cover a host of the endpoint table: its clients refuse the connection", "host", h)
+	}
 
 	counts := &stats.Stats{}
 	go counts.Run(ctx, log, cfg.SummaryInterval)
@@ -117,8 +129,8 @@ func run(log *slog.Logger) error {
 	handler := &proxy.Handler{
 		CookieKeys: proxy.KeysFromCertificate(certs),
 		Registry:   registry,
-		Table:      func() *claims.Table { return cfg.Claims },
-		PublicHost: cfg.PublicHost,
+		Table:      func() *claims.Table { return cfg.Table },
+		PublicPort: cfg.PublicPort,
 		Started:    time.Now(),
 		HoldWindow: cfg.HoldWindow,
 		HoldMax:    cfg.HoldMax,
@@ -137,10 +149,9 @@ func run(log *slog.Logger) error {
 		},
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
-	// Served on the published port 443 only: the Host names no other.
-	public := server.Public(cfg.PublicAddr, server.OnlyHost(cfg.PublicHost, []string{"443"}, counts, handler), certs)
+	public := server.Public(cfg.PublicAddr, server.OnlyHosts(hosts, cfg.PublicPort, counts, handler), certs)
 	front := &server.Front{
-		PublicHost: cfg.PublicHost, Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
+		Hosts: hosts, Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity:      cfg.MaxClientValidity,
 		LogLimiter:             &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
 		MaxRegistering:         cfg.MaxRegistering,
@@ -212,6 +223,17 @@ func lockEgress(log *slog.Logger) error {
 	log.Info("installed the egress rules; giving up every capability", "event", "egress-rules",
 		"table", "inet "+egress.Table)
 	return egress.DropAndExec()
+}
+
+// uncovered are the hosts that leaf is not valid for, none without a leaf.
+func uncovered(leaf *x509.Certificate, hosts []string) []string {
+	var out []string
+	for _, h := range hosts {
+		if leaf != nil && leaf.VerifyHostname(h) != nil {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // Publisher names this service in its logs and telemetry.

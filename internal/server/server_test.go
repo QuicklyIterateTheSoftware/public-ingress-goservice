@@ -103,7 +103,7 @@ func front(t *testing.T, certs certsource.CertSource, anchors *testpki.CA, regis
 	if register == nil {
 		register = func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) }
 	}
-	f := &server.Front{PublicHost: "qits.public.example.test", Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1", Register: register,
+	f := &server.Front{Hosts: []string{"qits.public.example.test", "nodes.public.example.test"}, Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1", Register: register,
 		MaxClientValidity: 24*time.Hour + 10*time.Minute}
 	srv := server.Public("", server.NotFound(), certs)
 	go f.Serve(ln, srv)
@@ -290,7 +290,7 @@ func startLimited(t *testing.T, maxRegistering int, tune ...func(*server.Front))
 		good: anchors.Application(t, "dev", "qits-onboarding-service"),
 		bad:  public.Application(t, "dev", "qits-onboarding-service"),
 		user: anchors.Issue(t, testpki.Spec{URIs: []string{"urn:qits:principal:user:alice"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})}
-	e.front = &server.Front{PublicHost: "qits.public.example.test", Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1",
+	e.front = &server.Front{Hosts: []string{"qits.public.example.test", "nodes.public.example.test"}, Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1",
 		Register:          func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) },
 		MaxClientValidity: 24*time.Hour + 10*time.Minute,
 		LogLimiter:        &server.Limiter{Burst: 3, Refill: time.Hour},
@@ -538,8 +538,13 @@ func publicConn(t *testing.T, e *limitedEnv) (net.Conn, bool) {
 
 func publicConnFrom(t *testing.T, e *limitedEnv, from string) (net.Conn, bool) {
 	t.Helper()
+	return publicConnTo(t, e, from, "qits.public.example.test")
+}
+
+func publicConnTo(t *testing.T, e *limitedEnv, from, host string) (net.Conn, bool) {
+	t.Helper()
 	d := &net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
-	c, err := tls.DialWithDialer(d, "tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test", NextProtos: []string{"http/1.1"}})
+	c, err := tls.DialWithDialer(d, "tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: host, NextProtos: []string{"http/1.1"}})
 	if err != nil {
 		return nil, false
 	}
@@ -603,6 +608,40 @@ func TestTheLongestIdleConnectionMakesRoom(t *testing.T) {
 	}
 	if sum := e.counts.Take(); sum.ConnectionsEvicted != 1 || sum.ConnectionsRefused != 0 {
 		t.Fatalf("counted %+v", sum)
+	}
+}
+
+// A host with no more than its reserved connections loses none to another
+// host, however many that one opens and however long its own are idle.
+func TestAHostKeepsItsConnectionsBesideABusyOne(t *testing.T) {
+	const busy, quiet = "qits.public.example.test", "nodes.public.example.test"
+	e := startLimited(t, 0, func(f *server.Front) { f.MaxConns = 8 }) // 2 reserved for each host
+	var kept []net.Conn
+	for range 2 {
+		c, ok := publicConnTo(t, e, "127.0.0.2", quiet)
+		if !ok {
+			t.Fatal("the quiet host was not served")
+		}
+		kept = append(kept, c)
+	}
+	time.Sleep(20 * time.Millisecond) // the quiet host's are idle the longest
+	for i := range 20 {
+		if _, ok := publicConnTo(t, e, fmt.Sprintf("127.0.1.%d", i+1), busy); !ok {
+			t.Fatalf("connection %d of the busy host was not served: it may replace its own", i)
+		}
+	}
+	for i, c := range kept {
+		if closed(c) {
+			t.Errorf("connection %d of the quiet host was closed for the busy one", i)
+		}
+		c.Close()
+	}
+	// A host that had none gets its part back from the busy one.
+	time.Sleep(50 * time.Millisecond)
+	for range 2 {
+		if _, ok := publicConnTo(t, e, "127.0.0.3", quiet); !ok {
+			t.Error("the quiet host found no place beside the busy one")
+		}
 	}
 }
 

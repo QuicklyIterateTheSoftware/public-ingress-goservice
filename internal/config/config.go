@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +25,7 @@ type Config struct {
 	// (QITS_HTTP_ADDR, default :8080). It is not published.
 	Addr string
 	// PublicAddr is the public TLS listener (QITS_PUBLIC_ADDR, default
-	// :8443), published as 443. It serves the public requests and, with ALPN
+	// :8443), published as PublicPort. It serves the public requests and, with ALPN
 	// public-ingress/1, the registration of the claiming services.
 	PublicAddr string
 	// CertFile and KeyFile are the public certificate chain and its key, PEM
@@ -41,12 +40,14 @@ type Config struct {
 	// (QITS_PUBLIC_DRAIN_TIMEOUT, default 10s: inside the 15s
 	// stop_grace_period; the release is stop-first, so the drain is dark).
 	DrainTimeout time.Duration
-	// PublicHost is the public name, sent as X-Forwarded-Host
-	// (QITS_PUBLIC_HOST, default <project>.public.<QITS_DOMAIN>).
-	PublicHost string
-	// Claims is the claim table (QITS_PUBLIC_CLAIM_TABLE, JSON of contract
-	// C2), handed over by the deployer. Required.
-	Claims *claims.Table
+	// PublicPort is the port the public dials (QITS_PUBLIC_PORT, default
+	// 8443, the published one). A request's Host may name no other, and the
+	// forwarded headers and redirects name it.
+	PublicPort string
+	// Table is the endpoint table (QITS_PUBLIC_ENDPOINT_TABLE, JSON), handed
+	// over by the deployer: the hosts served and their endpoints. Required;
+	// a table with no hosts is valid.
+	Table *claims.Table
 	// Anchors are the platform's trust anchors (QITS_TRUST_ANCHORS, PEM CA
 	// certificates, injected by the deployer), and only those: a claiming
 	// service's workload certificate must chain to one. Required.
@@ -171,20 +172,11 @@ func Load() (Config, error) {
 	if c.DrainTimeout, err = duration("QITS_PUBLIC_DRAIN_TIMEOUT", 10*time.Second); err != nil {
 		return c, err
 	}
-	c.PublicHost = get("QITS_PUBLIC_HOST", "")
-	if domain := strings.TrimSpace(os.Getenv("QITS_DOMAIN")); c.PublicHost == "" && domain != "" {
-		c.PublicHost = "public.qits." + domain
+	c.PublicPort = get("QITS_PUBLIC_PORT", "8443")
+	if n, err := strconv.ParseUint(c.PublicPort, 10, 16); err != nil || n == 0 || strconv.FormatUint(n, 10) != c.PublicPort {
+		return c, fmt.Errorf("QITS_PUBLIC_PORT: %q is not a port", c.PublicPort)
 	}
-	if c.PublicHost == "" {
-		return c, errors.New("QITS_DOMAIN is empty: set it, or QITS_PUBLIC_HOST")
-	}
-	// A bare DNS name, lower case: the proxy compares a Location's host to
-	// it as a browser would, so it must be in that form already.
-	c.PublicHost = strings.ToLower(c.PublicHost)
-	if !dnsName.MatchString(c.PublicHost) || len(c.PublicHost) > 253 {
-		return c, fmt.Errorf("QITS_PUBLIC_HOST %q is no bare DNS name (no scheme, user, port or trailing dot)", c.PublicHost)
-	}
-	if c.Claims, err = claims.Parse(os.Getenv("QITS_PUBLIC_CLAIM_TABLE")); err != nil {
+	if c.Table, err = claims.Parse(os.Getenv("QITS_PUBLIC_ENDPOINT_TABLE")); err != nil {
 		return c, err
 	}
 	if c.Anchors, err = Anchors(os.Getenv("QITS_TRUST_ANCHORS")); err != nil {
@@ -425,7 +417,7 @@ func positiveAtMost(name string, def, max int) (int, error) {
 //     MaxRequests): its headers (16 KiB at most) on both sides of the
 //     HTTP/2 framer and its goroutine; 27 KiB each measured with the
 //     client side included, 64 KiB;
-//   - the process itself: runtime, code, claim table, certificates, 24 MiB.
+//   - the process itself: runtime, code, endpoint table, certificates, 24 MiB.
 //
 // ClientMaxRequestsPerSession is the most forwarded requests per session
 // the client libraries take: 32 streams of 256 KiB fill their 8 MiB bound.
@@ -464,10 +456,9 @@ const (
 // The soft limit is 85 % of the container's memory: 272 MiB of the 320 MiB
 // the deployment declares, so the worst case leaves 15 MiB for the
 // collector inside the limit and 48 MiB outside it.
-// dnsName is a bare DNS name in lower case: labels of letters, digits and
-// inner "-", at least two of them.
-var dnsName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
-
+//
+// The number of hosts does not change it: they share each limit (package
+// fair), no limit is per host.
 func (c Config) Budget() int64 {
 	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending + int64(max(c.MaxPending/2, 1))*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +

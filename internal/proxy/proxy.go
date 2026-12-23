@@ -1,6 +1,7 @@
 // Package proxy is the public listener's handler: it sends each request down
-// a stream of the session that claimed its path, and answers 404 for a path
-// nobody declared.
+// a stream of the session that claimed its path on its host, and answers 404
+// for a path nobody declared there. The host is the one server.OnlyHosts
+// checked, never what the request says.
 //
 // public-ingress dials nothing for a public request: every request goes down a
 // socket a service opened.
@@ -17,11 +18,11 @@ import (
 	"path"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
@@ -33,11 +34,14 @@ const PrefixHeader = "X-Qits-Public-Prefix"
 // Handler is the public handler.
 type Handler struct {
 	Registry *routing.Registry
-	// Table is the claim table held, for the hold of a new task.
+	// Table is the endpoint table held, for the hold of a new task and the
+	// declared cookies. Its hosts share the limits (package fair).
 	Table func() *claims.Table
-	// PublicHost is the forwarded Host and X-Forwarded-Host:
-	// <project>.public.<domain>.
-	PublicHost string
+	// PublicPort is the port the public sees, "8443". It is part of the
+	// forwarded Host, X-Forwarded-Host and Forwarded, and of what counts as
+	// a host's own origin in a Location. Empty or "443" is https's default,
+	// which no name carries.
+	PublicPort string
 	// CookieKeys are the keys of the claim cookies' MAC (cookies.go): the
 	// first signs, every one verifies. main derives them from the public
 	// certificate's key (KeysFromCertificate); nil makes one random key
@@ -51,9 +55,10 @@ type Handler struct {
 	HoldWindow time.Duration
 	HoldMax    time.Duration
 	// MaxHeld caps the requests waiting in the hold at once (default 64);
-	// one more answers 503 at once.
+	// one more answers 503 at once. Each host has a part of its own.
 	MaxHeld int
-	held    atomic.Int64
+	heldMu  sync.Mutex
+	held    *fair.Pool
 	// RetryAfter is the Retry-After of a 503, in seconds.
 	RetryAfter string
 	Log        *slog.Logger
@@ -108,11 +113,19 @@ func (h *Handler) failed(sess *routing.Session, prefix string, err error) {
 	h.failLast, h.failRest = now, 0
 	h.failMu.Unlock()
 	h.log().Info("forwarded requests failed (at most one line per 10 s; the summary counts each)", "failed", n,
-		"session", sess.ID, "serial", sess.Serial, "prefix", prefix, "lastError", cut(err.Error(), 256))
+		"session", sess.ID, "serial", sess.Serial, "host", sess.Host, "prefix", prefix, "lastError", cut(err.Error(), 256))
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	server.SecurityHeaders(w.Header())
+	host := server.HostOf(r)
+	if host == "" {
+		// Only a request that server.OnlyHosts let pass has a host.
+		h.Stats.Misdirected()
+		w.Header().Set("Connection", "close")
+		http.Error(w, "421 misdirected request", http.StatusMisdirectedRequest)
+		return
+	}
 	// A request that is not forwarded has its body never read: the
 	// connection closes after the answer instead of draining it, so a slow
 	// body cannot keep it.
@@ -148,13 +161,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "400 bad request", http.StatusBadRequest)
 		return
 	}
-	prefix, sess, ok := h.Registry.Pick(p)
-	if !ok && h.granted(p) {
-		if time.Since(h.Started) < h.HoldWindow {
-			if n := h.held.Add(1); n <= orDefaultInt64(int64(h.MaxHeld), 64) {
-				prefix, sess, ok = h.wait(r.Context(), p)
-			}
-			h.held.Add(-1)
+	prefix, sess, ok := h.Registry.Pick(host, p)
+	if !ok && h.Table().Covers(host, p) {
+		if time.Since(h.Started) < h.HoldWindow && h.hold(host) {
+			prefix, sess, ok = h.wait(r.Context(), host, p)
+			h.unhold(host)
 		}
 		if !ok {
 			h.Stats.Unavailable()
@@ -202,7 +213,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		h.Registry.Remove(sess)
-		if prefix, sess, ok = h.Registry.Pick(p); !ok {
+		if prefix, sess, ok = h.Registry.Pick(host, p); !ok {
 			break
 		}
 	}
@@ -230,7 +241,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Del("Connection")
 	// Busy for eviction only now, while it holds a forwarding place.
 	defer server.Forwarding(r.Context())()
-	h.Stats.Served(prefix)
+	h.Stats.Served(host + prefix)
 	// The whole request ends at MaxDuration.
 	end := time.Now().Add(h.maxDuration())
 	ctx, stop := context.WithDeadline(ctx, end)
@@ -271,7 +282,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		r.Body = &meteredBody{ctx: ctx, ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}
 	}
-	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, prefix, sess, stream, &pl.prog)
+	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, host, prefix, sess, stream, &pl.prog)
 }
 
 func (h *Handler) retryAfter() string {
@@ -281,27 +292,58 @@ func (h *Handler) retryAfter() string {
 	return "5"
 }
 
-// granted tells whether the table gives some principal a prefix covering p.
-func (h *Handler) granted(p string) bool {
-	t := h.Table()
-	if t == nil {
+// hosts are the hosts that share the limits.
+func (h *Handler) hosts() []string {
+	if h.Table == nil {
+		return nil
+	}
+	return h.Table().Names()
+}
+
+// hold takes a place among the requests held for host, or reports false.
+func (h *Handler) hold(host string) bool {
+	h.heldMu.Lock()
+	defer h.heldMu.Unlock()
+	if h.held == nil {
+		h.held = fair.New(orDefaultInt(h.MaxHeld, 64), h.hosts())
+	}
+	if !h.held.Room(host) {
 		return false
 	}
-	for _, c := range t.Claims {
-		if routing.Covers(c.Prefix, p) {
-			return true
-		}
+	h.held.Take(host, 1)
+	return true
+}
+
+func (h *Handler) unhold(host string) {
+	h.heldMu.Lock()
+	defer h.heldMu.Unlock()
+	h.held.Give(host)
+}
+
+// authority is host as a client names it in a URL: with the public port,
+// unless that is https's own.
+func (h *Handler) authority(host string) string {
+	if h.PublicPort == "" || h.PublicPort == "443" {
+		return host
 	}
-	return false
+	return host + ":" + h.PublicPort
+}
+
+// port is the public port, never empty.
+func (h *Handler) port() string {
+	if h.PublicPort == "" {
+		return "443"
+	}
+	return h.PublicPort
 }
 
 // wait holds a request until a session claims its path, at most HoldMax.
-func (h *Handler) wait(ctx context.Context, p string) (string, *routing.Session, bool) {
+func (h *Handler) wait(ctx context.Context, host, p string) (string, *routing.Session, bool) {
 	deadline := time.NewTimer(h.HoldMax)
 	defer deadline.Stop()
 	for {
 		changed := h.Registry.Changed()
-		if prefix, sess, ok := h.Registry.Pick(p); ok {
+		if prefix, sess, ok := h.Registry.Pick(host, p); ok {
 			return prefix, sess, true
 		}
 		select {
@@ -350,7 +392,7 @@ func canonical(u *url.URL) bool {
 // MaxResponseHeaderBytes caps the response headers of a service.
 const MaxResponseHeaderBytes = 64 << 10
 
-func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string, sess *routing.Session, stream net.Conn, prog *progress) {
+func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix string, sess *routing.Session, stream net.Conn, prog *progress) {
 	var once sync.Once
 	transport := &http.Transport{
 		// One stream, one request (contract C3).
@@ -373,12 +415,13 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "claim.invalid"
-			// The public name, never the client's Host: a service must not
-			// build links or decisions on a name the client chose.
-			pr.Out.Host = h.PublicHost
+			// The host's own name and the public port, never the client's
+			// Host: a service must not build links or decisions on a name
+			// the client chose, and its links must name the port.
+			pr.Out.Host = h.authority(host)
 			strip(pr.Out.Header)
 			// Only the claim's own cookies, renamed back (requestCookies).
-			if c := h.requestCookies(pr.In.Header.Values("Cookie"), prefix, time.Now()); c != "" {
+			if c := h.requestCookies(pr.In.Header.Values("Cookie"), host, prefix, time.Now()); c != "" {
 				pr.Out.Header["Cookie"] = []string{c}
 			} else {
 				pr.Out.Header.Del("Cookie")
@@ -390,9 +433,10 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			// No request trailers: they would carry headers past strip.
 			pr.Out.Trailer = nil
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
-			pr.Out.Header.Set("X-Forwarded-Host", h.PublicHost)
+			pr.Out.Header.Set("X-Forwarded-Host", h.authority(host))
+			pr.Out.Header.Set("X-Forwarded-Port", h.port())
 			pr.Out.Header.Set(PrefixHeader, prefix)
-			pr.Out.Header.Set("Forwarded", `for="_hidden";proto=https`)
+			pr.Out.Header.Set("Forwarded", `for="_hidden";host="`+h.authority(host)+`";proto=https`)
 		},
 		Transport:     transport,
 		FlushInterval: -1,
@@ -427,9 +471,9 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
-	browser, renew := h.browserSecret(r.Header.Values("Cookie"))
+	browser, renew := h.browserSecret(r.Header.Values("Cookie"), host)
 	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess,
-		a: answer{prefix: prefix, reqURL: r.URL, publicHost: h.PublicHost, browser: browser, renew: renew}}, r)
+		a: answer{host: host, port: h.port(), prefix: prefix, reqURL: r.URL, browser: browser, renew: renew}}, r)
 }
 
 // errUpgrade ends an answer that switches protocols although the request

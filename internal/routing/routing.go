@@ -1,5 +1,7 @@
 // Package routing holds the live routes: which session serves which claimed
-// prefix, and which session a public request goes to.
+// prefix of which host, and which session a public request goes to. A session
+// belongs to one host, and hosts share nothing: the same prefix on two hosts
+// is two routes.
 //
 // A prefix is /seg(/seg)*, each segment [a-z0-9][a-z0-9._-]*, no trailing
 // slash. A request path matches the longest claimed prefix on a segment
@@ -30,7 +32,7 @@ const (
 var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
 
 // reserved are prefixes no service may claim, nor a prefix under them,
-// whatever the claim table says: public-ingress's own (/q, /.well-known), and
+// whatever the endpoint table says: public-ingress's own (/q, /.well-known), and
 // those that carry platform meaning for sign-in (/auth, /idp, /authorize,
 // /token, /oauth, /oauth2, /oidc), so a redirect target under one of them
 // on the public host is never a claimant's.
@@ -91,6 +93,9 @@ var ErrStreamsFull = errors.New("too many open streams")
 type Session struct {
 	// ID tells sessions apart in logs.
 	ID string
+	// Host is the one host the session registers on: the server name of
+	// its TLS connection, one of the endpoint table's.
+	Host string
 	// Principal is "application:<name>", from the client certificate.
 	Principal string
 	// Serial is the workload certificate's serial, hex. Unlike Instance the
@@ -156,18 +161,21 @@ func (s *Session) SetLabel(l Label) {
 	s.label = l
 }
 
-// Grants tells whether the claim table gives prefix to principal.
-type Grants func(principal, prefix string) bool
+// Grants tells whether the endpoint table gives prefix on host to principal.
+type Grants func(host, principal, prefix string) bool
 
-// Registry is the live route table. It also holds the claim table in force,
+// route is one prefix of one host.
+type route struct{ host, prefix string }
+
+// Registry is the live route table. It also holds the endpoint table in force,
 // so a claim is checked and installed in one step, and a table change and a
 // claim never interleave: a route the table in force does not grant is never
 // installed and never stays installed.
 type Registry struct {
 	mu       sync.Mutex
 	sessions map[*Session]bool
-	routes   map[string][]*Session
-	next     map[string]int
+	routes   map[route][]*Session
+	next     map[route]int
 	changed  chan struct{}
 	seq      uint64
 	grants   Grants
@@ -177,8 +185,8 @@ type Registry struct {
 func NewRegistry() *Registry {
 	return &Registry{
 		sessions: map[*Session]bool{},
-		routes:   map[string][]*Session{},
-		next:     map[string]int{},
+		routes:   map[route][]*Session{},
+		next:     map[route]int{},
 		changed:  make(chan struct{}),
 	}
 }
@@ -196,10 +204,11 @@ func (r *Registry) signal() {
 }
 
 // Claim gives s exactly the prefixes, replacing what it held, all or none.
-// It checks each prefix against the claim table in force (SetTable) under the
+// It checks each prefix against the endpoint table in force (SetTable) under the
 // same lock that installs it: a prefix the table does not grant to the
-// session's principal is refused with NotDeclared. A prefix that overlaps one
-// a session of another principal holds is refused with HeldByOther. A draining
+// session's principal on the session's host is refused with NotDeclared. A
+// prefix that overlaps one a session of another principal holds on that host
+// is refused with HeldByOther. A draining
 // session claims nothing (reason "").
 func (r *Registry) Claim(s *Session, prefixes []string) (refused, reason string, ok bool) {
 	r.mu.Lock()
@@ -208,13 +217,13 @@ func (r *Registry) Claim(s *Session, prefixes []string) (refused, reason string,
 		return "", "", false
 	}
 	for _, p := range prefixes {
-		if r.grants == nil || !r.grants(s.Principal, p) {
+		if r.grants == nil || !r.grants(s.Host, s.Principal, p) {
 			return p, NotDeclared, false
 		}
 	}
 	for _, p := range prefixes {
 		for held, list := range r.routes {
-			if !Overlaps(p, held) {
+			if held.host != s.Host || !Overlaps(p, held.prefix) {
 				continue
 			}
 			for _, other := range list {
@@ -228,20 +237,21 @@ func (r *Registry) Claim(s *Session, prefixes []string) (refused, reason string,
 	s.prefixes = append([]string(nil), prefixes...)
 	r.sessions[s] = true
 	for _, p := range s.prefixes {
-		r.routes[p] = append(r.routes[p], s)
+		at := route{s.Host, p}
+		r.routes[at] = append(r.routes[at], s)
 	}
 	r.signal()
 	return "", "", true
 }
 
-// Seq is the fetch sequence of the claim table in force; 0 before the first.
+// Seq is the fetch sequence of the endpoint table in force; 0 before the first.
 func (r *Registry) Seq() uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.seq
 }
 
-// SetTable puts the claim table of fetch sequence seq in force and, under the
+// SetTable puts the endpoint table of fetch sequence seq in force and, under the
 // same lock, drops every installed route it does not grant. Tables are
 // ordered by the order they were fetched (claims.Keeper's seq), never by the
 // table's own version, which may go down. A call with a seq not above the one
@@ -278,7 +288,8 @@ func (r *Registry) Remove(s *Session) {
 // unroute takes s off every route. The caller holds mu.
 func (r *Registry) unroute(s *Session) {
 	for _, p := range s.prefixes {
-		list := r.routes[p]
+		at := route{s.Host, p}
+		list := r.routes[at]
 		for i, other := range list {
 			if other == s {
 				list = append(list[:i:i], list[i+1:]...)
@@ -286,10 +297,10 @@ func (r *Registry) unroute(s *Session) {
 			}
 		}
 		if len(list) == 0 {
-			delete(r.routes, p)
-			delete(r.next, p)
+			delete(r.routes, at)
+			delete(r.next, at)
 		} else {
-			r.routes[p] = list
+			r.routes[at] = list
 		}
 	}
 	if !s.draining {
@@ -306,7 +317,7 @@ func (r *Registry) revoke(granted Grants) map[*Session][]string {
 	for s := range r.sessions {
 		var keep []string
 		for _, p := range s.prefixes {
-			if granted(s.Principal, p) {
+			if granted(s.Host, s.Principal, p) {
 				keep = append(keep, p)
 			} else {
 				lost[s] = append(lost[s], p)
@@ -318,7 +329,8 @@ func (r *Registry) revoke(granted Grants) map[*Session][]string {
 		r.unroute(s)
 		s.prefixes = keep
 		for _, p := range keep {
-			r.routes[p] = append(r.routes[p], s)
+			at := route{s.Host, p}
+			r.routes[at] = append(r.routes[at], s)
 		}
 	}
 	if len(lost) > 0 {
@@ -327,28 +339,30 @@ func (r *Registry) revoke(granted Grants) map[*Session][]string {
 	return lost
 }
 
-// Pick finds the session for a request path: the longest claimed prefix that
-// covers it, then the next session of that prefix in turn.
-func (r *Registry) Pick(path string) (prefix string, s *Session, ok bool) {
+// Pick finds the session for a request path on host: the longest claimed
+// prefix of that host that covers it, then the next session of that prefix in
+// turn.
+func (r *Registry) Pick(host, path string) (prefix string, s *Session, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, c := range Candidates(path) {
-		list := r.routes[c]
+		at := route{host, c}
+		list := r.routes[at]
 		if len(list) == 0 {
 			continue
 		}
-		i := r.next[c] % len(list)
-		r.next[c] = i + 1
+		i := r.next[at] % len(list)
+		r.next[at] = i + 1
 		return c, list[i], true
 	}
 	return "", nil, false
 }
 
-// Holders are the sessions routed on exactly prefix now.
-func (r *Registry) Holders(prefix string) []*Session {
+// Holders are the sessions routed on exactly prefix of host now.
+func (r *Registry) Holders(host, prefix string) []*Session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]*Session(nil), r.routes[prefix]...)
+	return append([]*Session(nil), r.routes[route{host, prefix}]...)
 }
 
 // Prefixes is what s holds now.

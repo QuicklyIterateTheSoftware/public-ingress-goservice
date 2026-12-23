@@ -1,70 +1,66 @@
 # How qits-deployments deploys this repository. It reads this file from the git host at the built
 # sha, so the answer travels with the commit.
 #
-# THE APPLICATION is qits-public (image qits/qits-public). It has no wire alias and no idp client:
-# no service dials it on a private network, and it dials nothing (qits-3523). The claiming services
-# reach it at its public name through the internet, as anyone does.
-application: qits-public
+# THE APPLICATION is public-ingress (image qits/public-ingress: an image is always
+# qits/<application>, whatever its project is). It has no wire alias and no idp client: no service
+# dials it on a private network, and it dials nothing (qits-3523).
+application: public-ingress
 
-# THE PUBLIC NAME (qits-3262, reconcile of 2026-12-06): public.qits.<domain>. `public_name: true`
-# tells qits-dns to write this one host as a public CNAME to node.<domain>.
-host: public
-public_name: true
+# THE INGRESS OF ALL PROJECTS (qits-5007): the deployer hands it the table of the approved
+# endpoints (QITS_PUBLIC_ENDPOINT_TABLE) and a certificate for *.public.<domain>, and answers the
+# names <project>.public.<domain>. Only this application of this repository, in the project
+# `public`, may state it. THE KEY IS NEW (qits-5006): a deployer without it does not know the key
+# and refuses this whole file, so that deployer has to be live before the first release from here.
+#
+# The ingress has no name of its own, so there is no `host:` and no `public_name:`.
+public_ingress: true
 health_path: /q/health/ready
 
 # ISOLATED (qits-3523, owner ruling 2026-12-08): attached to no overlay network. A compromise of
-# the public host must not reach any private service, so it shares no network with one. The public
-# traffic and the registration of claiming services both come in on the published host port; no edge routes to it, so it has no `routes:`. The health check is the container's
-# own curl on localhost:8080. It needs the qits-deployments release that knows `exposure: isolated`
-# and a host without routes: an older deployer refuses this file.
+# the ingress must not reach any private service, so it shares no network with one. The public
+# traffic and the registration of the services both come in on the published host port. The health
+# check is the container's own curl on localhost:8080, which is not published.
 exposure: isolated
 
-# NO CONNECTION OUT (qits-3523, finding 1). Isolated is not enough: a task that publishes a port is
-# on a bridge (`docker_gwbridge`; in ingress mode also swarm's `ingress`) that routes out through the
-# host, so code in the container could reach the host's ports and the internet. The image runs as 1001 and only its
-# binary gains NET_ADMIN, from a file capability, at start: it installs nftables rules in its own
-# network namespace that block every new outbound connection, then drops every capability and sets
-# no_new_privs before it serves. Without this grant the binary does not start. The capability acts
-# only on the container's own network namespace. The deployer must not run it as root (--user).
+# NO CONNECTION OUT (qits-3523). Isolated is not enough: a task that publishes a port is on a
+# bridge (`docker_gwbridge`) that routes out through the host, so code in the container could reach
+# the host's ports and the internet. The image runs as 1001 and only its binary gains NET_ADMIN,
+# from a file capability, at start: it installs nftables rules in its own network namespace that
+# block every new outbound connection, then drops every capability and sets no_new_privs before it
+# serves. Without this grant the binary does not start. The capability acts only on the container's
+# own network namespace. The deployer must not run it as root (--user).
 cap_add: NET_ADMIN
 
-# THE PUBLIC PORT, 443, the only one: public requests and, with ALPN qits-public/1, the claiming
-# services' registration. :8080 (health) is not published. HOST MODE, as qits-gateway's tunnel port
-# (qits-3523, third review): the task sees every client's own address, so the per-address caps act
-# (one client cannot hold every forwarding place). Swarm's ingress mode would show every client as
-# the routing mesh's address (qits-2797). Host mode also keeps the task off swarm's `ingress`
-# network.
-publishes: 443:8443
+# THE PUBLIC PORT, 8443, the only one: public requests and, with ALPN public-ingress/1, the
+# registration of the services. The deployer takes it for an endpoint without an endpoints.yml, and
+# a person has to approve 8443/tcp before the first deployment goes on. HOST MODE: the task sees
+# every client's own address, so the per-address caps act. Swarm's ingress mode would show every
+# client as the routing mesh's address (qits-2797).
+publishes: 8443:8443
 publish_mode: host
 
 # STOP-FIRST: a host port has one binder, so a new task cannot start beside the old one. The
-# release is dark: on SIGTERM the old task says goaway to every claiming session, stops taking
-# connections, and lets running requests finish for up to 10 s (QITS_PUBLIC_DRAIN_TIMEOUT); then
-# swarm starts the new task (the deployer pulled its image first), which locks its egress (under
-# 2.5 s) and listens. Dark time: the drain (0 to 10 s, it ends when no request runs) plus about 2 to
-# 5 s to start. A new task holds requests for a granted prefix up to 10 s in its first 30 s while
-# the services dial again. Downloads longer than the drain are cut.
+# release is dark: on SIGTERM the old task says goaway to every session, stops taking connections,
+# and lets running requests finish for up to 10 s (QITS_PUBLIC_DRAIN_TIMEOUT); then swarm starts
+# the new task, which locks its egress (under 2.5 s) and listens. Dark time: the drain plus about 2
+# to 5 s. In its first 30 s a new task holds requests for a declared path up to 10 s while the
+# services dial again. Downloads longer than the drain are cut.
 update_order: stop-first
 stop_grace_period: 15s
 
-# MEMORY (qits-3523, finding 4): every limit that a client can fill is capped, and the worst case
-# of all of them together is ~257 MiB (internal/config Budget: handshakes, registrations waiting
-# for their certificate, public connections, sessions, forwarded requests, streams a service left
-# open, requests held after a start, the process). 320m holds it, with the Go heap's soft limit at 85 % (272 MiB), derived at
-# start from the cgroup. The service refuses to start if its limits do not fit the container.
+# MEMORY: every limit that a client can fill is capped, and the worst case of all of them together
+# is ~257 MiB (internal/config Budget). The number of projects does not change it: they share each
+# limit. 320m holds it, with the Go heap's soft limit at 85 % (272 MiB), derived at start from the
+# cgroup. The service refuses to start if its limits do not fit the container.
 memory: 320m
 
-# No `resources:`: no idp client, no database. What qits-public needs comes from the deployer at
-# deploy time, through the Docker API, with no network:
-# - its own public certificate (`tls: own`, qits-3417: public.qits.<domain> only, never the shared
-#   wildcard key; swarm secrets, QITS_TLS_CERT_FILE/QITS_TLS_KEY_FILE);
-# - the trust anchors (QITS_TRUST_ANCHORS, which the deployer injects into every service): a
-#   claiming service's workload certificate must chain to them;
-# - the claim table (QITS_PUBLIC_CLAIM_TABLE, contract C2's body), built from every service's
-#   .config/qits/public.yml. A changed table or anchor bundle redeploys this service.
-# The service refuses to start without the table or the anchors.
+# ITS OWN CERTIFICATE, for *.public.<domain> only, never the platform's shared wildcard key. The
+# deployer hands it over as swarm secrets (QITS_TLS_CERT_FILE, QITS_TLS_KEY_FILE). A swarm secret
+# never changes inside a running task, so a renewal is a deployment (restart), dark for seconds.
+# The first task may start with a temporary certificate.
 #
-# certificate_reload: restart. A swarm secret never changes inside a running task: the deployer
-# redeploys the service with the new certificate: a stop-first release, dark for a few seconds.
+# No `resources:`: no idp client, no database. What the ingress needs beside the certificate and
+# the table is QITS_TRUST_ANCHORS, which every service gets: a registering service's workload
+# certificate must chain to them. It refuses to start without the table or the anchors.
 tls: own
 certificate_reload: restart

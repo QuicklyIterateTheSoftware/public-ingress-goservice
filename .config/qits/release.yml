@@ -3,8 +3,9 @@
 # builds the image; a release pushes the image with its SBOM.
 archetype: go-service
 
+# An image is always qits/<application>, whatever its project is.
 artifacts:
-  - { type: docker, name: qits/qits-public, sbom: .sbom/sbom.json }
+  - { type: docker, name: qits/public-ingress, sbom: .sbom/sbom.json }
 
 # No docs artifact and no docs/openapi.yml: the service has no API of its own, and health probes
 # stay out of an OpenAPI document (as in qits-githost-goservice). Without the document the QA

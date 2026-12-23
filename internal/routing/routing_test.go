@@ -35,10 +35,10 @@ func TestPrefixRules(t *testing.T) {
 }
 
 func session(principal string) *Session {
-	return &Session{ID: principal, Principal: principal, Open: func() (net.Conn, error) { return nil, net.ErrClosed }}
+	return &Session{ID: principal, Host: "one", Principal: principal, Open: func() (net.Conn, error) { return nil, net.ErrClosed }}
 }
 
-func all(string, string) bool { return true }
+func all(string, string, string) bool { return true }
 
 func TestClaimReleaseRevoke(t *testing.T) {
 	r := NewRegistry()
@@ -56,7 +56,7 @@ func TestClaimReleaseRevoke(t *testing.T) {
 	if p, reason, ok := r.Claim(b, []string{"/b", "/a/x"}); ok || p != "/a/x" || reason != HeldByOther {
 		t.Fatalf("an overlapping claim of another principal: %q %q %v", p, reason, ok)
 	}
-	if _, _, ok := r.Pick("/b"); ok {
+	if _, _, ok := r.Pick("one", "/b"); ok {
 		t.Fatal("a refused claim routed a prefix")
 	}
 	changed := r.Changed()
@@ -67,18 +67,18 @@ func TestClaimReleaseRevoke(t *testing.T) {
 		t.Fatal("release signalled no change")
 	}
 	for range 3 {
-		if _, s, _ := r.Pick("/a/y"); s != a2 {
+		if _, s, _ := r.Pick("one", "/a/y"); s != a2 {
 			t.Fatal("a released session still takes requests")
 		}
 	}
 	if _, _, ok := r.Claim(a1, []string{"/a"}); ok {
 		t.Fatal("a draining session claimed again")
 	}
-	lost, applied := r.SetTable(2, func(string, string) bool { return false })
+	lost, applied := r.SetTable(2, func(string, string, string) bool { return false })
 	if !applied || len(lost[a2]) != 1 {
 		t.Fatalf("revoke: %v", lost)
 	}
-	if _, _, ok := r.Pick("/a"); ok {
+	if _, _, ok := r.Pick("one", "/a"); ok {
 		t.Fatal("a revoked prefix routes")
 	}
 	if _, applied := r.SetTable(1, all); applied || r.Seq() != 2 {
@@ -115,11 +115,61 @@ func TestAClaimNeverOutlivesItsGrant(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.SetTable(2, func(string, string) bool { return false })
+			r.SetTable(2, func(string, string, string) bool { return false })
 		}()
 		wg.Wait()
-		if _, s, ok := r.Pick("/a"); ok {
+		if _, s, ok := r.Pick("one", "/a"); ok {
 			t.Fatalf("round %d: %s still holds /a after its grant was withdrawn", round, s.ID)
 		}
+	}
+}
+
+// Hosts share nothing: the same prefix on two hosts is two routes, of two
+// principals, and neither an overlap nor a request crosses from one to the
+// other.
+func TestHostsShareNoRoute(t *testing.T) {
+	r := NewRegistry()
+	r.SetTable(1, func(host, principal, prefix string) bool {
+		return host == "one" && principal == "application:a" || host == "two" && principal == "application:b"
+	})
+	a, b := session("application:a"), session("application:b")
+	b.Host = "two"
+	for _, s := range []*Session{a, b} {
+		if p, reason, ok := r.Claim(s, []string{"/x"}); !ok {
+			t.Fatalf("%s: %s %s", s.Host, p, reason)
+		}
+	}
+	if _, _, ok := r.Claim(a, []string{"/x", "/only-one"}); !ok {
+		t.Fatal("/only-one")
+	}
+	for range 3 {
+		if _, s, _ := r.Pick("one", "/x/y"); s != a {
+			t.Fatal("one served by another session")
+		}
+		if _, s, _ := r.Pick("two", "/x/y"); s != b {
+			t.Fatal("two served by another session")
+		}
+	}
+	if _, _, ok := r.Pick("two", "/only-one"); ok {
+		t.Fatal("a path of one answers on two")
+	}
+	if _, _, ok := r.Pick("three", "/x"); ok {
+		t.Fatal("a host without routes answers")
+	}
+	if len(r.Holders("one", "/x")) != 1 || len(r.Holders("two", "/only-one")) != 0 {
+		t.Fatal("Holders mixes the hosts")
+	}
+	// The same application on a host the table does not give it.
+	stray := session("application:a")
+	stray.Host = "two"
+	if _, reason, ok := r.Claim(stray, []string{"/x"}); ok || reason != NotDeclared {
+		t.Fatalf("a claim on another host: %q %v", reason, ok)
+	}
+	r.Remove(a)
+	if _, s, _ := r.Pick("two", "/x"); s != b {
+		t.Fatal("removing a session of one took the route of two")
+	}
+	if _, _, ok := r.Pick("one", "/x"); ok {
+		t.Fatal("a removed session still routes")
 	}
 }

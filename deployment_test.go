@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/x509"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -39,14 +40,20 @@ func declaration(t *testing.T) map[string]string {
 func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 	d := declaration(t)
 	want := map[string]string{
-		"exposure":  "isolated",
-		"publishes": "443:8443",
+		"application": "public-ingress",
+		// The deployer hands the endpoint table only to this application of
+		// this repository, and only with this key (qits-5006).
+		"public_ingress": "true",
+		"health_path":    "/q/health/ready",
+		"exposure":       "isolated",
+		"publishes":      "8443:8443",
 		// Host mode: every client shows its own address (qits-3523).
 		"publish_mode": "host",
 		// A host port has one binder: the old task stops first.
 		"update_order": "stop-first",
-		"public_name":  "true",
 		"tls":          "own",
+		// A swarm secret never changes inside a task.
+		"certificate_reload": "restart",
 		// The egress lock (qits-3523): the process needs NET_ADMIN for its
 		// first moment, to block every outbound connection.
 		"cap_add": "NET_ADMIN",
@@ -56,7 +63,7 @@ func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 			t.Errorf("%s: %q, want %q", k, d[k], v)
 		}
 	}
-	for _, k := range []string{"routes", "resources", "networks", "aliases", "replicas"} {
+	for _, k := range []string{"routes", "resources", "networks", "aliases", "replicas", "host", "public_name", "renamed_from", "ingress", "volumes"} {
 		if v, ok := d[k]; ok {
 			t.Errorf("%s: %q; an isolated public host declares none", k, v)
 		}
@@ -144,8 +151,7 @@ func TestTheServicePublishesInHostModeOnly(t *testing.T) {
 // The README and the deployment state the worst case Budget computes with
 // the defaults, and the memory the deployment declares.
 func TestTheMemoryFiguresAgree(t *testing.T) {
-	t.Setenv("QITS_DOMAIN", "example.test")
-	t.Setenv("QITS_PUBLIC_CLAIM_TABLE", `{"version":1,"claims":[]}`)
+	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":1,"hosts":[]}`)
 	t.Setenv("QITS_TRUST_ANCHORS", string(testpki.NewCA(t, "anchors").PEM))
 	cfg, err := config.Load()
 	if err != nil {
@@ -168,5 +174,20 @@ func TestTheMemoryFiguresAgree(t *testing.T) {
 	mem := declaration(t)["memory"]
 	if !strings.Contains(string(readme), "`memory: "+mem+"`") {
 		t.Errorf("README.md does not state memory: %s", mem)
+	}
+}
+
+// The start names each host that the certificate does not cover.
+func TestTheStartNamesHostsTheCertificateDoesNotCover(t *testing.T) {
+	leaf, err := x509.ParseCertificate(testpki.NewCA(t, "ca").Server(t, "*.public.example.test").Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := uncovered(leaf, []string{"nodes.public.example.test", "nodes.public.example.org"})
+	if len(got) != 1 || got[0] != "nodes.public.example.org" {
+		t.Errorf("%v", got)
+	}
+	if got := uncovered(nil, []string{"nodes.public.example.test"}); got != nil {
+		t.Errorf("without a certificate: %v", got)
 	}
 }

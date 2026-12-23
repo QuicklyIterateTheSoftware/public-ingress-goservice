@@ -54,12 +54,12 @@ func TestAdmitDoesNotWaitForTheVictimsClient(t *testing.T) {
 	f := &Front{MaxConns: 1}
 	f.perSourceInit()
 	rawA, a := tlsPair(t, cert)
-	if !f.admit(rawA, a, "192.0.2.1") {
+	if !f.admit(rawA, a, "192.0.2.1", "one") {
 		t.Fatal("the first connection was refused")
 	}
 	rawB, b := tlsPair(t, cert)
 	began := time.Now()
-	if !f.admit(rawB, b, "192.0.2.2") {
+	if !f.admit(rawB, b, "192.0.2.2", "one") {
 		t.Fatal("the second connection was refused")
 	}
 	if took := time.Since(began); took > time.Second {

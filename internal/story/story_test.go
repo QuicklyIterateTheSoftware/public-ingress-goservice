@@ -58,7 +58,11 @@ type env struct {
 type options struct {
 	holdWindow time.Duration
 	holdMax    time.Duration
-	claims     []claims.Claim
+	// claims are the endpoints of publicHost, more those of further hosts.
+	claims []claims.Endpoint
+	more   []claims.Host
+	// noHosts leaves the table empty.
+	noHosts bool
 	// addr reuses an address: a restarted task.
 	addr string
 	// publicCA and anchors reuse the CAs of an earlier task.
@@ -90,12 +94,15 @@ func start(t *testing.T, o options) *env {
 		o.publicCA, o.anchors = testpki.NewCA(t, "public CA"), testpki.NewCA(t, "qits anchors")
 	}
 	if o.claims == nil {
-		o.claims = []claims.Claim{
-			{Principal: onboarding, Prefix: "/onboarding/api/redeem", Cookies: []string{"inside", "root", "own", "strict"}},
-			{Principal: githost, Prefix: "/githost/public", Cookies: []string{"own"}},
+		o.claims = []claims.Endpoint{
+			{Principal: onboarding, Path: "/onboarding/api/redeem", Cookies: []string{"inside", "root", "own", "strict"}},
+			{Principal: githost, Path: "/githost/public", Cookies: []string{"own"}},
 		}
 	}
-	table := &claims.Table{Version: 1, Claims: o.claims}
+	table := &claims.Table{Version: 1, Hosts: append([]claims.Host{{Host: publicHost, Project: "qits", Endpoints: o.claims}}, o.more...)}
+	if o.noHosts {
+		table.Hosts = nil
+	}
 	registry := routing.NewRegistry()
 	registry.SetTable(1, table.Granted)
 	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log,
@@ -111,14 +118,6 @@ func start(t *testing.T, o options) *env {
 	if o.holdMax == 0 {
 		o.holdMax = 2 * time.Second
 	}
-	handler := &proxy.Handler{
-		Registry: registry, Table: func() *claims.Table { return table }, PublicHost: publicHost,
-		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax, MaxHeld: o.maxRequests, Log: o.log,
-		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
-			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
-			SharedSources: o.sharedSources, ResponseHeaderTimeout: o.responseHeaderTimeout,
-			MaxStreamsPerPrincipal: o.maxRequestsPerPrincipal, EvictAfter: o.evictAfter, StreamLinger: o.streamCloseTimeout},
-	}
 	if o.addr == "" {
 		o.addr = "127.0.0.1:0"
 	}
@@ -126,11 +125,19 @@ func start(t *testing.T, o options) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	handler := &proxy.Handler{
+		Registry: registry, Table: func() *claims.Table { return table }, PublicPort: port,
+		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax, MaxHeld: o.maxRequests, Log: o.log,
+		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
+			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
+			SharedSources: o.sharedSources, ResponseHeaderTimeout: o.responseHeaderTimeout,
+			MaxStreamsPerPrincipal: o.maxRequestsPerPrincipal, EvictAfter: o.evictAfter, StreamLinger: o.streamCloseTimeout},
+	}
 	front := &server.Front{Certs: certs, Anchors: o.anchors.Pool(), RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity: config.DefaultMaxClientValidity, SharedSources: o.sharedSources, MaxConns: o.maxConns}
-	front.PublicHost = publicHost
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	srv := server.Public("", server.OnlyHost(publicHost, []string{port}, nil, handler), certs)
+	front.Hosts = table.Names()
+	srv := server.Public("", server.OnlyHosts(table.Names(), port, nil, handler), certs)
 	go front.Serve(ln, srv)
 	e := &env{
 		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler,
@@ -268,6 +275,7 @@ func TestAClaimedPathAnswers(t *testing.T) {
 		"X-Forwarded-For":   {"1.2.3.4"},
 		"X-Forwarded-Host":  {"evil.example"},
 		"X-Forwarded-Proto": {"http"},
+		"X-Forwarded-Port":  {"1"},
 		"X-Qits-User":       {"admin"},
 		"X-Qits-Roles":      {"qits:admin"},
 		"Authorization":     {"Bearer public-token"},
@@ -282,15 +290,18 @@ func TestAClaimedPathAnswers(t *testing.T) {
 	if got.ServedBy != "onboarding" || got.Path != "/onboarding/api/redeem/abc?x=1" {
 		t.Fatalf("served %+v", got)
 	}
-	// The service sees the public name as Host, never what the client sent.
-	if got.Host != publicHost {
-		t.Errorf("Host %q reached the service, want %q", got.Host, publicHost)
+	// The service sees the public name and port as Host, never what the
+	// client sent.
+	_, port, _ := net.SplitHostPort(e.addr)
+	if got.Host != publicHost+":"+port {
+		t.Errorf("Host %q reached the service, want %q", got.Host, publicHost+":"+port)
 	}
 	want := map[string]string{
 		"X-Forwarded-Proto":    "https",
-		"X-Forwarded-Host":     publicHost,
+		"X-Forwarded-Host":     publicHost + ":" + port,
+		"X-Forwarded-Port":     port,
 		"X-Qits-Public-Prefix": "/onboarding/api/redeem",
-		"Forwarded":            `for="_hidden";proto=https`,
+		"Forwarded":            `for="_hidden";host="` + publicHost + ":" + port + `";proto=https`,
 		"Authorization":        "Bearer public-token",
 	}
 	for k, v := range want {
@@ -485,9 +496,9 @@ func TestTheRegistrationRefusesAWrongCredential(t *testing.T) {
 
 // Longest prefix wins, and sessions of one principal take turns.
 func TestLongestPrefixAndRoundRobin(t *testing.T) {
-	e := start(t, options{claims: []claims.Claim{
-		{Principal: githost, Prefix: "/githost/public"},
-		{Principal: githost, Prefix: "/githost/public/deep"},
+	e := start(t, options{claims: []claims.Endpoint{
+		{Principal: githost, Path: "/githost/public"},
+		{Principal: githost, Path: "/githost/public/deep"},
 	}})
 	a, b := e.dial(t, "qits-githost-goservice"), e.dial(t, "qits-githost-goservice")
 	a.Serve(echo("a"))

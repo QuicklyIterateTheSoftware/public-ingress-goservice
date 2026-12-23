@@ -21,14 +21,14 @@ import (
 // hands it over.
 func TestAClaimantCannotEvictOtherCookies(t *testing.T) {
 	chrome := chromeAt(t, "--host-resolver-rules=MAP *.example.test 127.0.0.1")
-	table, err := claims.Parse(`{"version": 1, "claims": [
-		{"principal": "application:qits-onboarding-service", "prefix": "/onboarding/api/redeem", "cookies": ["own"]},
-		{"principal": "application:qits-githost-goservice", "prefix": "/githost/public", "cookies": ["aa", "ab"]},
-		{"principal": "application:qits-githost-goservice", "prefix": "/githost/raw", "cookies": ["ga"]}]}`)
+	table, err := claims.Parse(`{"version": 1, "hosts": [{"host": "` + publicHost + `", "project": "qits", "endpoints": [
+		{"path": "/onboarding/api/redeem", "principal": "application:qits-onboarding-service", "application": "qits-onboarding-service", "environment": "dev", "cookies": ["own"]},
+		{"path": "/githost/public", "principal": "application:qits-githost-goservice", "application": "qits-githost-goservice", "environment": "dev", "cookies": ["aa", "ab"]},
+		{"path": "/githost/raw", "principal": "application:qits-githost-goservice", "application": "qits-githost-goservice", "environment": "dev", "cookies": ["ga"]}]}]}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := start(t, options{claims: table.Claims})
+	e := start(t, options{claims: table.Endpoints(publicHost)})
 	_, port, _ := net.SplitHostPort(e.addr)
 	pub := "https://qits.public.example.test:" + port
 

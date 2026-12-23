@@ -10,11 +10,11 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
-const table = `{"version":3,"claims":[{"principal":"application:qits-onboarding-service","prefix":"/onboarding/api/redeem"}]}`
+const table = `{"version":1,"hosts":[{"host":"nodes.public.example.test","project":"nodes","endpoints":[{"path":"/join","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[]}]}]}`
 
 func setAll(t *testing.T, anchors string) {
 	for _, name := range []string{"QITS_HTTP_ADDR", "QITS_PUBLIC_ADDR", "QITS_TLS_CERT_FILE", "QITS_TLS_KEY_FILE", "QITS_TLS_RELOAD_INTERVAL", "QITS_PUBLIC_DRAIN_TIMEOUT",
-		"QITS_PUBLIC_HOST", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID",
+		"QITS_PUBLIC_PORT", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID",
 		"QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL", "QITS_PUBLIC_SUMMARY_INTERVAL",
 		"QITS_PUBLIC_MAX_REGISTERING", "QITS_PUBLIC_HANDSHAKE_TIMEOUT", "QITS_PUBLIC_SLOT_WAIT", "QITS_PUBLIC_CERT_TIMEOUT", "QITS_PUBLIC_MAX_PENDING",
 		"QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", "QITS_PUBLIC_MAX_SESSIONS", "QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL",
@@ -27,8 +27,7 @@ func setAll(t *testing.T, anchors string) {
 	// Removed: set at all, even empty, it stops the start.
 	t.Setenv("QITS_PUBLIC_CLIENT_ADDRESSES", "")
 	_ = os.Unsetenv("QITS_PUBLIC_CLIENT_ADDRESSES")
-	t.Setenv("QITS_DOMAIN", "example.test")
-	t.Setenv("QITS_PUBLIC_CLAIM_TABLE", table)
+	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", table)
 	t.Setenv("QITS_TRUST_ANCHORS", anchors)
 }
 
@@ -39,7 +38,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Addr != ":8080" || c.PublicAddr != ":8443" || c.CertFile != DefaultCertFile || c.KeyFile != DefaultKeyFile ||
-		c.CertInterval != time.Minute || c.DrainTimeout != 10*time.Second || c.PublicHost != "qits.public.example.test" ||
+		c.CertInterval != time.Minute || c.DrainTimeout != 10*time.Second || c.PublicPort != "8443" ||
 		c.HoldWindow != 30*time.Second || c.HoldMax != 10*time.Second || c.TaskID == "" ||
 		c.MaxClientValidity != 24*time.Hour+10*time.Minute || c.FailureBurst != 20 || c.FailureRefill != 3*time.Second ||
 		c.SummaryInterval != 5*time.Minute || c.MaxRegistering != 64 || c.HandshakeTimeout != 10*time.Second ||
@@ -51,12 +50,12 @@ func TestDefaults(t *testing.T) {
 		c.MaxHandshakesPerSource != 16 || c.MaxPendingPerSource != 64 {
 		t.Fatalf("defaults: %+v", c)
 	}
-	if c.Claims.Holder("/onboarding/api/redeem") != "application:qits-onboarding-service" || c.Anchors == nil {
+	if !c.Table.Granted("nodes.public.example.test", "application:nodes-control", "/join") || c.Anchors == nil {
 		t.Fatalf("the handed-over table and anchors: %+v", c)
 	}
 }
 
-// Missing configuration stops the start: no domain, no claim table, no
+// Missing configuration stops the start: no endpoint table, no
 // anchors, an anchor that is no CA. public-ingress needs no idp client: none of
 // QITS_RESOURCE_IDP_* is read.
 func TestMissingConfigurationStopsTheStart(t *testing.T) {
@@ -64,18 +63,17 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 	leaf := ca.Application(t, "dev", "x")
 	leafPEM := "-----BEGIN CERTIFICATE-----\n" + b64(leaf.Certificate[0]) + "-----END CERTIFICATE-----\n"
 	for name, set := range map[string]func(){
-		"no domain":                   func() { t.Setenv("QITS_DOMAIN", "") },
-		"no claim table":              func() { t.Setenv("QITS_PUBLIC_CLAIM_TABLE", "") },
-		"broken claim table":          func() { t.Setenv("QITS_PUBLIC_CLAIM_TABLE", "{") },
-		"no anchors":                  func() { t.Setenv("QITS_TRUST_ANCHORS", "") },
-		"a leaf as anchor":            func() { t.Setenv("QITS_TRUST_ANCHORS", leafPEM) },
-		"a zero burst":                func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "0") },
-		"a public host with a port":   func() { t.Setenv("QITS_PUBLIC_HOST", "public.example.test:443") },
-		"a public host with a dot":    func() { t.Setenv("QITS_PUBLIC_HOST", "public.example.test.") },
-		"a public host with a scheme": func() { t.Setenv("QITS_PUBLIC_HOST", "https://public.example.test") },
-		"a public host with a user":   func() { t.Setenv("QITS_PUBLIC_HOST", "u@public.example.test") },
-		"a public host with a path":   func() { t.Setenv("QITS_PUBLIC_HOST", "public.example.test/x") },
-		"a domain with a port":        func() { t.Setenv("QITS_DOMAIN", "example.test:8443") },
+		"no endpoint table":                  func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", "") },
+		"broken endpoint table":              func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", "{") },
+		"another table version":              func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":2,"hosts":[]}`) },
+		"qits-public's table":                func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":1,"claims":[]}`) },
+		"a public port of 0":                 func() { t.Setenv("QITS_PUBLIC_PORT", "0") },
+		"a public port with a zero in front": func() { t.Setenv("QITS_PUBLIC_PORT", "08443") },
+		"a public port that is an address":   func() { t.Setenv("QITS_PUBLIC_PORT", ":8443") },
+		"a public port too high":             func() { t.Setenv("QITS_PUBLIC_PORT", "65536") },
+		"no anchors":                         func() { t.Setenv("QITS_TRUST_ANCHORS", "") },
+		"a leaf as anchor":                   func() { t.Setenv("QITS_TRUST_ANCHORS", leafPEM) },
+		"a zero burst":                       func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "0") },
 		"a client certificate window over a workload certificate's": func() {
 			t.Setenv("QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "24h11m")
 		},
@@ -204,16 +202,12 @@ func TestTheRemovedClientAddressSettingStopsTheStart(t *testing.T) {
 	}
 }
 
-// QITS_PUBLIC_HOST is kept in lower case: the proxy compares hosts with it
-// as a browser does.
-func TestThePublicHostIsKeptInLowerCase(t *testing.T) {
+// An empty table is valid: the ingress starts and serves no host.
+func TestAnEmptyTableStarts(t *testing.T) {
 	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
-	t.Setenv("QITS_PUBLIC_HOST", "Public.Example.Test")
+	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":1,"hosts":[]}`)
 	c, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.PublicHost != "public.example.test" {
-		t.Errorf("PublicHost %q", c.PublicHost)
+	if err != nil || len(c.Table.Names()) != 0 {
+		t.Fatalf("%v %v", c.Table, err)
 	}
 }

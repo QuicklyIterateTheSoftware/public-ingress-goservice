@@ -17,11 +17,13 @@ import (
 	"time"
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 )
 
-// Front is the one public listener (:8443, published as 443). A client that
+// Front is the one public listener (:8443, published as 8443). A client that
 // offers ALPN RegisterALPN is a claiming service: it must show a client
 // certificate that chains to Anchors, and its connection goes to Register.
 // Every other client is the public: no client certificate is asked for, and
@@ -29,13 +31,14 @@ import (
 // registration needs no port of its own and no network of its own: services
 // reach it at the public name, as anyone does (qits-3523).
 type Front struct {
-	// PublicHost is the one name served (QITS_PUBLIC_HOST, lower case). A
+	// Hosts are the names served, the endpoint table's, in lower case. A
 	// ClientHello whose server name (lower-cased, one trailing dot dropped)
-	// is absent or another is refused in the handshake with
+	// is absent or none of them is refused in the handshake with
 	// unrecognized_name: the public and the claiming services alike. The
 	// node's other names reach the same address, and the wildcard
-	// certificate covers them. Required: empty refuses every client.
-	PublicHost string
+	// certificate covers hosts that are not in the table. Empty refuses
+	// every client.
+	Hosts []string
 	// Certs is the public certificate, for both kinds of client.
 	Certs certsource.CertSource
 	// Anchors are the platform's trust anchors, and only those.
@@ -103,7 +106,9 @@ type Front struct {
 	// 256), MaxConnsPerSource those from one source address (default 32).
 	// Past a cap the connection idle the longest is closed; when none is
 	// idle, the new one. Registrations are not counted here: their sessions
-	// have caps of their own (package register).
+	// have caps of their own (package register). Each host has a reserved
+	// part of MaxConns (package fair): below it a host loses no connection
+	// to another host's.
 	MaxConns          int
 	MaxConnsPerSource int
 	// SharedSources is for tests only (no setting reaches it): every client
@@ -125,6 +130,7 @@ type Front struct {
 	ctSources   map[string]*list.List // the registrations of certified, per source key, oldest first
 	conns       map[net.Conn]*conn    // public connections after their handshake
 	perSource   map[string]int
+	perHost     *fair.Pool // the connections of conns, per host
 	warned      map[string]time.Time
 	hold        func()           // tests: runs inside a verification slot
 	checked     func()           // tests: runs after checkedAt is set
@@ -340,6 +346,7 @@ func (f *Front) helloArrived(r *registration) {
 type conn struct {
 	tc     net.Conn // the *tls.Conn the HTTP server holds
 	raw    net.Conn // its TCP connection: closing it never waits for the client
+	host   string   // its server name, one of Hosts
 	source string   // SourceKey of its address; "" when sources are shared
 	busy   int      // requests on it that hold a forwarding place
 	since  time.Time
@@ -353,8 +360,9 @@ type conn struct {
 // A connection is busy only while one of its requests holds a forwarding
 // place (Forwarding); anything else, a request for an unclaimed path or a
 // slow body that is not forwarded, leaves it evictable. The count drops
-// when the connection closes.
-func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
+// when the connection closes. For MaxConns, a host that holds no more than
+// its reserved part loses none to another host (oldestFor).
+func (f *Front) admit(raw *trackedConn, tc net.Conn, addr, host string) bool {
 	max, perSource := f.MaxConns, f.MaxConnsPerSource
 	if max <= 0 {
 		max = 256
@@ -370,17 +378,19 @@ func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
 		f.mu.Lock()
 		if f.conns == nil {
 			f.conns = map[net.Conn]*conn{}
+			f.perHost = fair.New(max, f.Hosts)
 		}
 		var victim *conn
 		reason := ""
 		switch {
 		case source != "" && f.perSource[source] >= perSource:
-			victim, reason = f.oldestIdle(source), "too-many-connections-from-source"
+			victim, reason = f.oldestIdle(func(c *conn) bool { return c.source == source }), "too-many-connections-from-source"
 		case len(f.conns) >= max:
-			victim, reason = f.oldestIdle(""), "too-many-connections"
+			victim, reason = f.oldestFor(host), "too-many-connections"
 		}
 		if reason == "" {
-			f.conns[tc] = &conn{tc: tc, raw: raw, source: source, since: time.Now()}
+			f.conns[tc] = &conn{tc: tc, raw: raw, host: host, source: source, since: time.Now()}
+			f.perHost.Take(host, 1)
 			if source != "" {
 				f.perSource[source]++
 			}
@@ -408,12 +418,25 @@ func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
 	}
 }
 
-// oldestIdle is the connection idle the longest, of source or of all when
-// source is "". The caller holds mu.
-func (f *Front) oldestIdle(source string) *conn {
+// oldestFor is the connection to close for a new one to host at the cap of
+// all: the one idle the longest of the hosts above their reserved part. The
+// host itself counts among them once it has its part. With the default limits
+// there is always one: those hosts hold at least half of all connections, 128,
+// and at most 64 can be busy. Else one of host itself. The caller holds mu.
+func (f *Front) oldestFor(host string) *conn {
+	full := !f.perHost.Below(host)
+	if c := f.oldestIdle(func(c *conn) bool { return f.perHost.Over(c.host) || full && c.host == host }); c != nil {
+		return c
+	}
+	return f.oldestIdle(func(c *conn) bool { return c.host == host })
+}
+
+// oldestIdle is the connection idle the longest of those ok accepts. The
+// caller holds mu.
+func (f *Front) oldestIdle(ok func(*conn) bool) *conn {
 	var best *conn
 	for _, c := range f.conns {
-		if c.busy > 0 || (source != "" && c.source != source) {
+		if c.busy > 0 || !ok(c) {
 			continue
 		}
 		if best == nil || c.since.Before(best.since) {
@@ -436,6 +459,7 @@ func (f *Front) forgetLocked(tc net.Conn) {
 		return
 	}
 	delete(f.conns, tc)
+	f.perHost.Give(c.host)
 	if c.source != "" {
 		if f.perSource[c.source]--; f.perSource[c.source] <= 0 {
 			delete(f.perSource, c.source)
@@ -582,7 +606,7 @@ type registration struct {
 	arrived   bool            // its certificate arrived
 	waitSince time.Time       // when it began to wait for its certificate
 	reserved  bool            // it holds a place of its source's reserve
-	wrongName bool            // its server name is not PublicHost
+	wrongName bool            // its server name is none of Hosts
 	shed      bool            // closed to make room for a newer one
 }
 
@@ -1186,7 +1210,7 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			// The whole ClientHello is in: the rest of the client's flight
 			// gets its own byte limit.
 			r.limit.allow(MaxClientFlight)
-			if f.PublicHost == "" || NormalName(hello.ServerName) != f.PublicHost {
+			if !slices.Contains(f.Hosts, claims.NormalHost(hello.ServerName)) {
 				r.wrongName = true
 				// Go sends internal_error for a refused hello; the
 				// alert a client can understand goes first, in plain
@@ -1217,14 +1241,9 @@ const afterCheck = time.Second
 var unrecognizedName = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70}
 
 var (
-	errWrongName = errors.New("the server name is not the public host")
+	errWrongName = errors.New("the server name is no host of the endpoint table")
 	errShed      = errors.New("too many registrations of this source wait for their certificate")
 )
-
-// NormalName is a DNS name lower-cased with one trailing dot dropped.
-func NormalName(name string) string {
-	return strings.TrimSuffix(strings.ToLower(name), ".")
-}
 
 // verifyWorkload checks a registering client certificate: it chains to an
 // anchor directly (qits-certificates issues no intermediates, so none are
@@ -1384,7 +1403,7 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 		_ = tc.Close()
 		return
 	}
-	if f.perSourceInit(); !f.admit(raw, tc, addr) {
+	if f.perSourceInit(); !f.admit(raw, tc, addr, claims.NormalHost(tc.ConnectionState().ServerName)) {
 		_ = raw.Close()
 		return
 	}

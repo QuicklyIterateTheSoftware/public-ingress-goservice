@@ -14,7 +14,7 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 )
 
-// Every claimant shares one origin, and a browser parses a header more
+// The claimants of a host share one origin, and a browser parses a header more
 // leniently than Go does. So the proxy never passes a service's header line
 // on: it parses the value and writes a new line from what it parsed, for
 // the headers in answerHeaders only. Every other header is dropped.
@@ -69,11 +69,12 @@ var quietlyDropped = map[string]bool{"Date": true, "Server": true, "Strict-Trans
 
 // answer is what the builders need to know of one forwarded request.
 type answer struct {
-	prefix     string   // the claimed prefix that matched
-	reqURL     *url.URL // the public request's URL
-	publicHost string
-	browser    string // the request's browser secret (browserSecret), or ""
-	renew      bool   // the request held more than one: the answer sets a new one
+	host    string   // the project's public host, a bare lower-case name
+	port    string   // the public port, as digits
+	prefix  string   // the claimed prefix that matched
+	reqURL  *url.URL // the public request's URL
+	browser string   // the request's browser secret (browserSecret), or ""
+	renew   bool     // the request held more than one: the answer sets a new one
 }
 
 // answerWriter sits between the reverse proxy and the client. It swallows
@@ -168,7 +169,7 @@ func (h *Handler) answerHeaders(in http.Header, a *answer, sess *routing.Session
 	}
 	if dropped != "" && sess.FirstWarning(routing.WarnHeader) {
 		h.log().Warn("dropped a response header outside the allowlist or with a value public-ingress does not write; later ones of this session are counted in its session-end line",
-			"session", sess.ID, "serial", sess.Serial, "prefix", a.prefix, "header", cut(dropped, 64))
+			"session", sess.ID, "serial", sess.Serial, "host", a.host, "prefix", a.prefix, "header", cut(dropped, 64))
 	}
 	if cookies := h.cookies(in.Values("Set-Cookie"), a, sess); len(cookies) > 0 {
 		out["Set-Cookie"] = cookies
@@ -354,7 +355,8 @@ func oneOf(allowed ...string) func(string, *answer) string {
 // host only over https, written as a new absolute URL. Anything that
 // url.Parse and a browser's (WHATWG) parser could read differently is
 // refused: spaces, tabs, backslashes, "https:host" and "https:///host"
-// forms, user information, a port other than 443 on the public host.
+// forms, user information, another port than the public one on the public
+// host (without a port the URL means 443).
 // Relative references are resolved against the public request here.
 func location(v string, a *answer) string {
 	if v == "" || strings.ContainsAny(v, " \t\\") || !printable(v) {
@@ -387,9 +389,14 @@ func location(v string, a *answer) string {
 		if host, ok = normalHost(u.Host); !ok {
 			return ""
 		}
-		// publicHost is a bare lower-case name, checked at start (config).
-		if name, port, _ := strings.Cut(host, ":"); name == a.publicHost {
-			if port != "" {
+		// a.host is a bare lower-case name, checked at start (claims). The
+		// port must be the public one: the same name on another port is
+		// not this service.
+		if name, port, _ := strings.Cut(host, ":"); name == a.host {
+			if port == "" {
+				port = "443"
+			}
+			if port != a.port {
 				return ""
 			}
 			same = true

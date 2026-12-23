@@ -25,7 +25,7 @@ func counting(h http.Handler, running *atomic.Int32) http.Handler {
 // oneReplica starts a host with one application of one replica (one
 // session, 16 places) serving pollService.
 func oneReplica(t *testing.T, running *atomic.Int32) *env {
-	e := start(t, options{claims: []claims.Claim{{Principal: "application:third", Prefix: "/third"}}, queueWait: 500 * time.Millisecond})
+	e := start(t, options{claims: []claims.Endpoint{{Principal: "application:third", Path: "/third"}}, queueWait: 500 * time.Millisecond})
 	c := e.dial(t, "third")
 	c.Serve(counting(pollService, running))
 	mustClaim(t, c, "/third")
@@ -82,10 +82,10 @@ func TestFourAddressesHoldAOneReplicaApplication(t *testing.T) {
 // request while it waits for its service: here an office (one address) has
 // six running under ordinary load, and a new visitor arrives at a full host.
 func TestAPostTheServiceReceivedIsNeverEndedForAWaiter(t *testing.T) {
-	e := start(t, options{claims: []claims.Claim{
-		{Principal: onboarding, Prefix: "/onboarding/api/redeem"},
-		{Principal: githost, Prefix: "/githost/public"},
-		{Principal: "application:third", Prefix: "/third"},
+	e := start(t, options{claims: []claims.Endpoint{
+		{Principal: onboarding, Path: "/onboarding/api/redeem"},
+		{Principal: githost, Path: "/githost/public"},
+		{Principal: "application:third", Path: "/third"},
 	}, queueWait: 500 * time.Millisecond, evictAfter: 300 * time.Millisecond})
 	var acted atomic.Int64
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

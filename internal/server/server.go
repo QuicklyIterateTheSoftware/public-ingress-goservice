@@ -5,6 +5,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"net/http"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 	"qits.wohlben.eu/qits-integrations-golib/health"
 )
@@ -38,14 +40,15 @@ func NotFound() http.Handler {
 	})
 }
 
-// HSTS is the Strict-Transport-Security of the public host, set here alone:
-// a claiming service's own HSTS would act on every claimant's paths.
+// HSTS is the Strict-Transport-Security of every host, set here alone: a
+// claiming service's own HSTS would act on every claimant's paths. A browser
+// keeps it per host, for all ports.
 const HSTS = "max-age=31536000"
 
 // HostPolicy is public-ingress's own Content-Security-Policy, on every
 // answer. frame-ancestors: no page may be framed. sandbox: every page gets
-// an opaque origin, with scripts and forms but without allow-same-origin,
-// popups or downloads. The public host shares its site, and the platform
+// an opaque origin, with scripts and forms but without allow-same-origin or
+// popups. A public host shares its site, and the platform
 // session cookie's Domain, with the private hosts; a page of an opaque
 // origin sends "Origin: null", gets no same-site cookies on its requests,
 // and cannot read or write cookies or storage. So a claimant's page can
@@ -132,21 +135,47 @@ const (
 	MaxStreamsPerConn = 16
 )
 
-// OnlyHost answers 421 itself, before any routing, counting or forwarding,
-// to a request whose Host (HTTP/2: :authority) is not exactly host, with no
-// port or one of ports, or whose connection's server name is another.
-// The node's other names reach the same address and the wildcard
-// certificate covers them; public-ingress answers for its own name only.
-func OnlyHost(host string, ports []string, counts *stats.Stats, next http.Handler) http.Handler {
+type hostKey struct{}
+
+// WithHost is ctx for a request on host, one of the endpoint table's.
+func WithHost(ctx context.Context, host string) context.Context {
+	return context.WithValue(ctx, hostKey{}, host)
+}
+
+// HostOf is the host OnlyHosts found r on, a bare lower-case name, or "".
+func HostOf(r *http.Request) string {
+	host, _ := r.Context().Value(hostKey{}).(string)
+	return host
+}
+
+// OnlyHosts answers 421 itself, before any routing, counting or forwarding,
+// to a request that does not name the host of its own connection: the
+// connection's server name must be one of hosts, and the request's Host
+// (HTTP/2: :authority) exactly that name, with no port or with port. What it
+// lets pass carries the host in its context (HostOf).
+//
+// All hosts share one wildcard certificate and one address, so a browser may
+// send requests for a second host over the HTTP/2 connection it has to the
+// first (RFC 9113 9.1.1). They get 421 too, and the browser sends them again
+// over a connection of their own. That connection stays open: its own
+// requests go on. An HTTP/1.1 connection closes, as the rest of the
+// request is not read.
+func OnlyHosts(hosts []string, port string, counts *stats.Stats, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name, port, hasPort := strings.Cut(r.Host, ":")
-		if name != host || hasPort && !slices.Contains(ports, port) || r.TLS == nil || NormalName(r.TLS.ServerName) != host {
+		host := ""
+		if r.TLS != nil {
+			host = claims.NormalHost(r.TLS.ServerName)
+		}
+		name, p, hasPort := strings.Cut(r.Host, ":")
+		if !slices.Contains(hosts, host) || name != host || hasPort && p != port {
 			counts.Misdirected()
 			SecurityHeaders(w.Header())
-			w.Header().Set("Connection", "close")
-			http.Error(w, "421 this host answers only for "+host, http.StatusMisdirectedRequest)
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+			http.Error(w, "421 the request names another host than its connection", http.StatusMisdirectedRequest)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(WithHost(r.Context(), host)))
 	})
 }

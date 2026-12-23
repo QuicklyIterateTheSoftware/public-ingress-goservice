@@ -176,10 +176,10 @@ var pollService = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) 
 })
 
 func threeApps(t *testing.T, h http.Handler) *env {
-	e := start(t, options{claims: []claims.Claim{
-		{Principal: onboarding, Prefix: "/onboarding/api/redeem"},
-		{Principal: githost, Prefix: "/githost/public"},
-		{Principal: "application:third", Prefix: "/third"},
+	e := start(t, options{claims: []claims.Endpoint{
+		{Principal: onboarding, Path: "/onboarding/api/redeem"},
+		{Principal: githost, Path: "/githost/public"},
+		{Principal: "application:third", Path: "/third"},
 	}})
 	for _, app := range []struct{ name, prefix string }{{"qits-onboarding-service", "/onboarding/api/redeem"}, {"qits-onboarding-service", "/onboarding/api/redeem"},
 		{"qits-githost-goservice", "/githost/public"}, {"qits-githost-goservice", "/githost/public"}, {"third", "/third"}} {

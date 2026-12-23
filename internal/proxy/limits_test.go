@@ -5,9 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
@@ -21,14 +25,14 @@ func fill(s *slots, sess *routing.Session, ago time.Duration, waits bool) *place
 		p.prog.blocked[reading] = p.start
 	}
 	s.places[p] = true
-	s.running++
+	s.pool.Take(sess.Host, 1)
 	s.perSess[sess]++
 	s.perPrincipal[sess.Principal]++
 	return p
 }
 
-func newSlots() *slots {
-	return &slots{perSess: map[*routing.Session]int{}, perPrincipal: map[string]int{}, perSource: map[string]int{}, perScope: map[string]int{},
+func newSlots(total int) *slots {
+	return &slots{pool: fair.New(total, []string{"one", "two"}), perSess: map[*routing.Session]int{}, perPrincipal: map[string]int{}, perSource: map[string]int{}, perScope: map[string]int{},
 		places: map[*place]bool{}}
 }
 
@@ -37,11 +41,11 @@ func newSlots() *slots {
 func TestAVictimStalledOnItsClientGoesFirst(t *testing.T) {
 	const window = time.Second
 	for range 20 {
-		s := newSlots()
-		a := &routing.Session{Principal: "application:a"}
+		s := newSlots(2)
+		a := &routing.Session{Host: "one", Principal: "application:a"}
 		fill(s, a, 10*window, false) // the fallback: old, moves nothing
 		onClient := fill(s, a, 2*window, true)
-		if got := s.victim(a, 2, 2, 2, window, 8192); got != onClient {
+		if got := s.victim(a, 2, 2, window, 8192); got != onClient {
 			t.Fatal("the fallback request went before the one stalled on its client")
 		}
 	}
@@ -52,17 +56,17 @@ func TestAVictimStalledOnItsClientGoesFirst(t *testing.T) {
 func TestAVictimOfAnApplicationOverItsShareGoesFirst(t *testing.T) {
 	const window = time.Second
 	for range 20 {
-		s := newSlots()
-		a := &routing.Session{Principal: "application:a"}
-		b := &routing.Session{Principal: "application:b"}
-		c := &routing.Session{Principal: "application:c"}
+		s := newSlots(6)
+		a := &routing.Session{Host: "one", Principal: "application:a"}
+		b := &routing.Session{Host: "one", Principal: "application:b"}
+		c := &routing.Session{Host: "one", Principal: "application:c"}
 		fill(s, b, 9*window, true) // b holds 1 of 6: below its share of 3
 		fill(s, a, 3*window, true)
 		oldestOfA := fill(s, a, 5*window, true)
 		fill(s, a, 4*window, true)
 		fill(s, a, 2*window, true)
 		fill(s, a, 2*window, true) // a holds 5 of 6
-		if got := s.victim(c, 6, 6, 6, window, 8192); got != oldestOfA {
+		if got := s.victim(c, 6, 6, window, 8192); got != oldestOfA {
 			t.Fatalf("picked a place of %s started %v ago, want a's oldest", got.sess.Principal, time.Since(got.start).Round(window))
 		}
 	}
@@ -75,16 +79,18 @@ func TestAFullQueueStillEndsAStalledRequest(t *testing.T) {
 	h := &Handler{Limits: Limits{MaxStreams: 2, MaxStreamsPerSession: 2, MaxStreamsPerPrincipal: 1,
 		EvictAfter: window, QueueWait: 2 * time.Second, SharedSources: true}}
 	s := &h.slots
-	*s = *newSlots()
-	s.evictedFor = map[string]time.Time{}
-	a := &routing.Session{Principal: "application:a"}
-	b := &routing.Session{Principal: "application:b"}
+	*s = *newSlots(2)
+	s.pool = fair.New(2, []string{"one"})
+	s.evictedFor, s.lastEvicted = map[string]time.Time{}, map[string]time.Time{}
+	s.waiting = fair.New(2, []string{"one"})
+	a := &routing.Session{Host: "one", Principal: "application:a"}
+	b := &routing.Session{Host: "one", Principal: "application:b"}
 	stalled := fill(s, a, 2*window, true)
 	stalled.cancel = func(error) { go h.give(stalled) }
 	fill(s, b, 2*window, false)
-	s.waiting = 2 // the queue is full
+	s.waiting.Take("one", 2) // the queue is full
 	began := time.Now()
-	pl, ok := h.take(context.Background(), &routing.Session{Principal: "application:a"}, nil, func(error) {})
+	pl, ok := h.take(context.Background(), &routing.Session{Host: "one", Principal: "application:a"}, nil, func(error) {})
 	if !ok {
 		t.Fatalf("answered 503 after %v with a stalled request to end", time.Since(began))
 	}
@@ -98,7 +104,7 @@ func TestAFullQueueStillEndsAStalledRequest(t *testing.T) {
 func TestIPv6SourcesAggregateAt56And48(t *testing.T) {
 	h := &Handler{Limits: Limits{MaxStreams: 64, MaxStreamsPerSession: 64, MaxStreamsPerPrincipal: 64, MaxStreamsPerSource: 2,
 		QueueWait: 10 * time.Millisecond}}
-	a := &routing.Session{Principal: "application:a"}
+	a := &routing.Session{Host: "one", Principal: "application:a"}
 	took := func(addr string) bool {
 		_, ok := h.take(context.Background(), a, h.sources("["+addr+"]:443"), func(error) {})
 		return ok
@@ -152,7 +158,7 @@ func TestAWriteAfterTheEndFailsAtOnce(t *testing.T) {
 // even when the request never ends; a later give does nothing.
 func TestTheBackstopGivesThePlaceBack(t *testing.T) {
 	h := &Handler{Limits: Limits{MaxDuration: 50 * time.Millisecond, BodyTimeout: 10 * time.Millisecond, StreamLinger: 10 * time.Millisecond}}
-	pl, ok := h.take(context.Background(), &routing.Session{Principal: "application:a"}, nil, func(error) {})
+	pl, ok := h.take(context.Background(), &routing.Session{Host: "one", Principal: "application:a"}, nil, func(error) {})
 	if !ok {
 		t.Fatal("no place")
 	}
@@ -208,8 +214,8 @@ func TestAPostStillUploadingCanStall(t *testing.T) {
 // session's places and a quarter of an application's, at least 2.
 func TestAnAddressHoldsAQuarterOfEachScope(t *testing.T) {
 	h := &Handler{Limits: Limits{QueueWait: 20 * time.Millisecond}}
-	a1 := &routing.Session{Principal: "application:a"}
-	a2 := &routing.Session{Principal: "application:a"}
+	a1 := &routing.Session{Host: "one", Principal: "application:a"}
+	a2 := &routing.Session{Host: "one", Principal: "application:a"}
 	held := 0
 	for i := range 4 { // four /64s of one /48, 8 tries each, on two sessions
 		src := h.sources(fmt.Sprintf("[2001:db8:1:%x00::1]:1234", i))
@@ -229,7 +235,7 @@ func TestAnAddressHoldsAQuarterOfEachScope(t *testing.T) {
 	if _, ok := h.take(context.Background(), a1, h.sources("198.51.100.7:1"), func(error) {}); !ok {
 		t.Fatal("another address got no place")
 	}
-	b := &routing.Session{Principal: "application:b"}
+	b := &routing.Session{Host: "one", Principal: "application:b"}
 	n := 0
 	for range 8 {
 		if _, ok := h.take(context.Background(), b, h.sources("198.51.100.8:1"), func(error) {}); ok {
@@ -238,5 +244,86 @@ func TestAnAddressHoldsAQuarterOfEachScope(t *testing.T) {
 	}
 	if n != 4 {
 		t.Fatalf("one IPv4 address holds %d places of a one-session application, want 4", n)
+	}
+}
+
+// A waiter of one host ends no request of another that holds no more than
+// its reserved places; one that holds more, and more than the waiter's host,
+// gives one up.
+func TestAVictimOfAnotherHostIsOnlyTakenAboveItsPart(t *testing.T) {
+	const window = time.Second
+	one := &routing.Session{Host: "one", Principal: "application:a"}
+	two := &routing.Session{Host: "two", Principal: "application:b"}
+	s := newSlots(8) // 2 reserved for each host
+	for range 6 {
+		fill(s, one, 5*window, true)
+	}
+	for range 2 {
+		fill(s, two, 5*window, true)
+	}
+	if got := s.victim(one, 8, 8, window, 8192); got == nil || got.sess != one {
+		t.Fatalf("a waiter of the host with 6 of 8 took %v, want one of its own", got)
+	}
+	if got := s.victim(two, 8, 8, window, 8192); got == nil {
+		t.Fatal("a waiter of the host with 2 of 8 found nothing to end")
+	}
+	// The host at its reserved part alone, its requests running well: the
+	// other finds none there.
+	s = newSlots(8)
+	for range 6 {
+		p := fill(s, one, 5*window, false)
+		p.start = time.Now() // too young to end
+	}
+	for range 2 {
+		fill(s, two, 50*window, true)
+	}
+	if got := s.victim(one, 8, 8, window, 8192); got != nil {
+		t.Fatalf("a place of %s was taken from its reserved part", got.sess.Host)
+	}
+}
+
+// One project that asks for everything leaves the others their part: of the
+// running requests, of the queue, and of the requests held for a service
+// that is not there yet.
+func TestAHostCannotTakeAnothersPlaces(t *testing.T) {
+	table := &claims.Table{Version: 1, Hosts: []claims.Host{{Host: "one"}, {Host: "two"}, {Host: "three"}, {Host: "four"}}}
+	h := &Handler{Table: func() *claims.Table { return table },
+		Limits: Limits{QueueWait: 100 * time.Millisecond, SharedSources: true, MaxStreamsPerSession: 64, MaxStreamsPerPrincipal: 64}}
+	none := func(error) {}
+	take := func(host string, n int) int {
+		var got atomic.Int64
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// Many applications, so no other cap is the one that acts.
+				sess := &routing.Session{Host: host, Principal: fmt.Sprintf("application:%s-%d", host, i%16)}
+				if _, ok := h.take(context.Background(), sess, nil, none); ok {
+					got.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		return int(got.Load())
+	}
+	// 64 places, 32 of them reserved, 8 for each of four hosts.
+	if n := take("one", 200); n != 40 {
+		t.Fatalf("one host took %d of 64 places, want 40: its 8 and the 32 for all", n)
+	}
+	for _, host := range []string{"two", "three", "four"} {
+		if n := take(host, 20); n != 8 {
+			t.Errorf("%s got %d places beside the busy host, want its 8", host, n)
+		}
+	}
+	if n := h.slots.pool.Running(); n != 64 {
+		t.Errorf("%d run, want 64 and no more", n)
+	}
+	held := 0
+	for h.hold("one") {
+		held++
+	}
+	if held != 40 || !h.hold("two") {
+		t.Errorf("one host holds %d waiting requests, want 40, and another still some", held)
 	}
 }

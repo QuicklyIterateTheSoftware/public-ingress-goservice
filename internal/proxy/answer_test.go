@@ -26,6 +26,9 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 )
 
+// testHost is the host of answerProxy, served on port 8443.
+const testHost = "qits.public.example"
+
 // testKey is the cookie MAC key of answerProxy; testBrowser a browser
 // secret. signed writes a claim cookie's value as that handler does, for
 // testBrowser, issued now.
@@ -39,7 +42,7 @@ var (
 // secretOf is the browser secret of random bytes all b, under key.
 func secretOf(key []byte, b byte) string {
 	r := bytes.Repeat([]byte{b}, 16)
-	return base64.RawURLEncoding.EncodeToString(append(r, secretMAC(key, r)...))
+	return base64.RawURLEncoding.EncodeToString(append(r, secretMAC(key, testHost, r)...))
 }
 
 func signed(prefix, name, value string) string {
@@ -48,7 +51,7 @@ func signed(prefix, name, value string) string {
 
 func signedAt(key []byte, prefix, name, value, browser string, at time.Time) string {
 	issued := issuedAt(at)
-	return issued + "." + cookieMAC(key, prefix, name, value, browser, issued) + "." + value
+	return issued + "." + cookieMAC(key, testHost, prefix, name, value, browser, issued) + "." + value
 }
 
 // answerProxy puts one service (application:b) at /b behind the real
@@ -58,15 +61,28 @@ func answerProxy(t *testing.T, service http.HandlerFunc) *httptest.Server {
 	return answerProxyDeclaring(t, []string{"sid", "t", "a", "b"}, service)
 }
 
+// tableB gives /b on testHost to application:b, with cookies.
+func tableB(cookies []string) *claims.Table {
+	return &claims.Table{Version: 1, Hosts: []claims.Host{{Host: testHost, Project: "qits",
+		Endpoints: []claims.Endpoint{{Principal: "application:b", Path: "/b", Cookies: cookies}}}}}
+}
+
+// onHost stands for server.OnlyHosts having found the requests on host.
+func onHost(host string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(server.WithHost(r.Context(), host)))
+	})
+}
+
 // answerProxyDeclaring is answerProxy with other declared cookies. The
 // table is built here, not parsed, so it may declare more than
 // claims.Parse allows.
 func answerProxyDeclaring(t *testing.T, cookies []string, service http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	reg := routing.NewRegistry()
-	table := &claims.Table{Claims: []claims.Claim{{Principal: "application:b", Prefix: "/b", Cookies: cookies}}}
-	reg.SetTable(1, func(p, x string) bool { return table.Granted(p, x) })
-	sess := &routing.Session{ID: "b#1", Principal: "application:b", Serial: "1",
+	table := tableB(cookies)
+	reg.SetTable(1, table.Granted)
+	sess := &routing.Session{ID: "b#1", Host: testHost, Principal: "application:b", Serial: "1",
 		Open: func() (net.Conn, error) {
 			a, z := net.Pipe()
 			go (&http.Server{Handler: service}).Serve(&oneConn{c: z, done: make(chan struct{})})
@@ -75,10 +91,10 @@ func answerProxyDeclaring(t *testing.T, cookies []string, service http.HandlerFu
 	if _, _, ok := reg.Claim(sess, []string{"/b"}); !ok {
 		t.Fatal("claim")
 	}
-	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicHost: "qits.public.example",
+	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicPort: "8443",
 		CookieKeys: func() [][]byte { return [][]byte{testKey} },
 		Started:    time.Now().Add(-time.Hour)}
-	srv := httptest.NewServer(h)
+	srv := httptest.NewServer(onHost(testHost, h))
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -307,27 +323,31 @@ func TestOnlyAllowlistedHeadersPass(t *testing.T) {
 		{"Location", "../c/x", ""},
 		{"Location", "/c/x", ""},
 		{"Location", "/b/..;/c", ""},
-		{"Location", "https://qits.public.example/b/z", "/b/z"},
-		{"Location", "https://qits.public.example/c", ""},
+		{"Location", "https://qits.public.example:8443/b/z", "/b/z"},
+		{"Location", "https://qits.public.example:8443/c", ""},
+		// Without a port, or with another, the host is not this origin.
+		{"Location", "https://qits.public.example/b/z", ""},
+		{"Location", "https://qits.public.example:443/b/z", ""},
+		{"Location", "https://qits.public.example:/b/z", ""},
+		// Another project's host is another site.
+		{"Location", "https://nodes.public.example:8443/join", "https://nodes.public.example:8443/join"},
 		{"Location", "https://idp.example/login?x=1", "https://idp.example/login?x=1"},
 		{"Location", "//idp.example/login", "https://idp.example/login"},
 		{"Location", "http://idp.example/", ""},
 		{"Location", "javascript:alert(1)", ""},
 		{"Location", "https://u:p@idp.example/", ""},
 		// Spellings of the public host a browser reads as the same origin.
-		{"Location", "https://qits.public.example:443/c", ""},
-		{"Location", "https://qits.public.example:443/b/z", "/b/z"},
-		{"Location", "https://qits.public.example./c", ""},
-		{"Location", "https://PUBLIC.Qits.Example/c", ""},
-		{"Location", "https://PUBLIC.Qits.Example./b/z", "/b/z"},
-		{"Location", "https://qits.public.example:8443/b/z", ""},
-		{"Location", "//qits.public.example/c", ""},
-		{"Location", "//qits.public.example/b/z", "/b/z"},
-		{"Location", `/\qits.public.example/c`, ""},
-		{"Location", `\\qits.public.example/c`, ""},
-		{"Location", "https:qits.public.example/c", ""},
-		{"Location", "https:///qits.public.example/c", ""},
-		{"Location", "https://x@qits.public.example/b/z", ""},
+		{"Location", "https://qits.public.example.:8443/c", ""},
+		{"Location", "https://QITS.Public.Example:8443/c", ""},
+		{"Location", "https://QITS.Public.Example.:8443/b/z", "/b/z"},
+		{"Location", "https://qits.public.example:08443/c", ""},
+		{"Location", "//qits.public.example:8443/c", ""},
+		{"Location", "//qits.public.example:8443/b/z", "/b/z"},
+		{"Location", `/\qits.public.example:8443/c`, ""},
+		{"Location", `\\qits.public.example:8443/c`, ""},
+		{"Location", "https:qits.public.example:8443/c", ""},
+		{"Location", "https:///qits.public.example:8443/c", ""},
+		{"Location", "https://x@qits.public.example:8443/b/z", ""},
 		{"Location", "/b/%2e%2e/c", ""},
 		{"Location", "/b/%2E%2E%2Fc", ""},
 		{"Location", "/b/z/%2e%2e/%2e%2e/c", ""},
@@ -512,9 +532,9 @@ func TestAnAnswerKeepsTheBrowsersSecret(t *testing.T) {
 	if secret != testBrowser {
 		t.Errorf("the browser secret became %q", secret)
 	}
-	table := &claims.Table{Claims: []claims.Claim{{Principal: "application:b", Prefix: "/b", Cookies: []string{"sid"}}}}
+	table := tableB([]string{"sid"})
 	h := &Handler{CookieKeys: func() [][]byte { return [][]byte{testKey} }, Table: func() *claims.Table { return table }}
-	if got := h.requestCookies([]string{"__Host-qpb=" + testBrowser + "; " + claim}, "/b", time.Now()); got != "sid=1" {
+	if got := h.requestCookies([]string{"__Host-qpb=" + testBrowser + "; " + claim}, testHost, "/b", time.Now()); got != "sid=1" {
 		t.Errorf("the cookie set does not verify: %q", got)
 	}
 }
@@ -593,7 +613,7 @@ func TestAMadeUpBrowserSecretIsNone(t *testing.T) {
 			}
 		}
 		h := &Handler{CookieKeys: func() [][]byte { return [][]byte{testKey} }}
-		if set == "" || set == secret || !h.secretValid(set) {
+		if set == "" || set == secret || !h.secretValid(testHost, set) {
 			t.Errorf("%s: the answer set the secret %q, want a new valid one", name, set)
 		}
 	}
@@ -652,5 +672,74 @@ func TestProxyTrustHeadersAreStripped(t *testing.T) {
 	}
 	if !strings.Contains(got, "x-hub-signature-256\n") {
 		t.Errorf("a service's own header was dropped: %q", got)
+	}
+}
+
+// All hosts have one key, but a browser secret and a claim cookie count only
+// on the host they were made for: one project's service cannot mint or
+// replay what another project's service will take for its own.
+func TestACookieOfAnotherHostIsNone(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, r.Header.Get("Cookie"))
+	})
+	const other = "nodes.public.example"
+	random := bytes.Repeat([]byte{0}, 16)
+	otherSecret := base64.RawURLEncoding.EncodeToString(append(random, secretMAC(testKey, other, random)...))
+	issued := issuedAt(time.Now())
+	otherClaim := func(secret string) string {
+		return cookieMarker("/b") + "sid=" + issued + "." + cookieMAC(testKey, other, "/b", "sid", "1", secret, issued) + ".1"
+	}
+	ask := func(cookie string) string {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/b/x", nil)
+		req.Header.Set("Cookie", cookie)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		return string(body)
+	}
+	own := cookieMarker("/b") + "sid=" + signed("/b", "sid", "1")
+	if got := ask("__Host-qpb=" + testBrowser + "; " + own); got != "sid=1" {
+		t.Fatalf("the host's own cookie: %q", got)
+	}
+	if got := ask("__Host-qpb=" + testBrowser + "; " + otherClaim(testBrowser)); got != "" {
+		t.Errorf("a claim cookie of the other host passed: %q", got)
+	}
+	if got := ask("__Host-qpb=" + otherSecret + "; " + own); got != "" {
+		t.Errorf("a browser secret of the other host passed: %q", got)
+	}
+	if got := ask("__Host-qpb=" + otherSecret + "; " + otherClaim(otherSecret)); got != "" {
+		t.Errorf("both of the other host passed: %q", got)
+	}
+}
+
+// A path that declares no cookies gets no browser secret either: the jar
+// holds one per host that sets cookies, no more (claims.MaxCookies).
+func TestAPathWithoutCookiesSetsNone(t *testing.T) {
+	srv := answerProxyDeclaring(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Set-Cookie", "sid=1")
+	})
+	res := getB(t, srv, "/b/x", http.Header{"Cookie": {"__Host-qpb=x; __Host-qpb=y"}})
+	if c := res.Header.Values("Set-Cookie"); len(c) != 0 {
+		t.Errorf("Set-Cookie %q", c)
+	}
+}
+
+// The proxy routes only what server.OnlyHosts let pass: without a host it
+// answers 421 and asks no service.
+func TestWithoutACheckedHostNothingIsForwarded(t *testing.T) {
+	reached := false
+	table := tableB(nil)
+	reg := routing.NewRegistry()
+	reg.SetTable(1, table.Granted)
+	reg.Claim(&routing.Session{ID: "b#1", Host: testHost, Principal: "application:b",
+		Open: func() (net.Conn, error) { reached = true; return nil, net.ErrClosed }}, []string{"/b"})
+	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicPort: "8443"}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "https://"+testHost+":8443/b", nil))
+	if w.Code != http.StatusMisdirectedRequest || reached {
+		t.Errorf("answered %d, service reached: %v", w.Code, reached)
 	}
 }

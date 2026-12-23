@@ -1,4 +1,7 @@
-// Package register serves the claiming services (contract C3). A service
+// Package register serves the claiming services (contract C3), as qits-public
+// does, with one difference: a session belongs to the host that its TLS
+// connection named (SNI), and registers only what the endpoint table gives its
+// application on that host. A service
 // reaches public-ingress at its public name through the internet, on the public
 // port, with ALPN public-ingress/1 and its workload certificate (qits-3523); the
 // front listener (package server) checks the certificate against the
@@ -31,6 +34,7 @@ import (
 	"github.com/hashicorp/yamux"
 	"qits.wohlben.eu/public-ingress-goservice/internal/bounded"
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
@@ -58,9 +62,9 @@ type Message struct {
 // Server accepts the claiming services.
 type Server struct {
 	Registry *routing.Registry
-	// Table is the claim table in force, the one the deployer handed over.
-	// The Registry checks claims against it; here it only names the reason
-	// of a refusal.
+	// Table is the endpoint table in force, the one the deployer handed
+	// over. The Registry checks claims against it; here it names the reason
+	// of a refusal, and its hosts share the sessions and the streams.
 	Table *claims.Table
 	// TaskID names this public-ingress task in `claimed`.
 	TaskID string
@@ -74,7 +78,9 @@ type Server struct {
 	// MaxSessions caps the sessions of all principals together (default
 	// 128), MaxSessionsPerPrincipal those of one application (default 16).
 	// A session past a cap is closed before yamux starts. Zero means the
-	// default, never no limit.
+	// default, never no limit. Each host has a reserved part of MaxSessions
+	// (package fair), which only applications of its own can take: the
+	// certificate and the table say who they are.
 	MaxSessions             int
 	MaxSessionsPerPrincipal int
 	// MaxStreams caps the streams public-ingress holds open in all sessions
@@ -93,7 +99,7 @@ type Server struct {
 	mu       sync.Mutex
 	conns    map[*routing.Session]*conn
 	held     map[string]int // sessions per principal, reserved before yamux
-	total    int
+	pool     *fair.Pool     // the same sessions per host (share)
 	closed   bool
 	draining bool
 	ids      atomic.Int64
@@ -390,16 +396,29 @@ func (s *Server) maxPerPrincipal() int {
 	return 16
 }
 
-// reserve takes a session place for principal, or names the cap that is
-// full.
-func (s *Server) reserve(principal string) string {
+// share is whose part of the sessions principal uses on host: the host's when
+// the table gives principal something there, else nobody's (""). So sessions
+// that can claim nothing never fill a project's part.
+func (s *Server) share(host, principal string) string {
+	if s.Table.Declares(host, principal) {
+		return host
+	}
+	return ""
+}
+
+// reserve takes a session place for principal on host, or names the cap that
+// is full.
+func (s *Server) reserve(host, principal string) string {
 	maxAll, maxOne := s.MaxSessions, s.maxPerPrincipal()
 	if maxAll <= 0 {
 		maxAll = 128
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.total >= maxAll {
+	if s.pool == nil {
+		s.pool = fair.New(maxAll, s.Table.Names())
+	}
+	if !s.pool.Room(s.share(host, principal)) {
 		return TooManySessions
 	}
 	if s.held[principal] >= maxOne {
@@ -409,14 +428,14 @@ func (s *Server) reserve(principal string) string {
 		s.held = map[string]int{}
 	}
 	s.held[principal]++
-	s.total++
+	s.pool.Take(s.share(host, principal), 1)
 	return ""
 }
 
-func (s *Server) unreserve(principal string) {
+func (s *Server) unreserve(host, principal string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.total--
+	s.pool.Give(s.share(host, principal))
 	if s.held[principal]--; s.held[principal] <= 0 {
 		delete(s.held, principal)
 	}
@@ -425,7 +444,7 @@ func (s *Server) unreserve(principal string) {
 func (s *Server) count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.total
+	return s.pool.Running()
 }
 
 // guarded logs why the frame guard ended a session, if it did.
@@ -481,6 +500,13 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = tc.Close()
 		return
 	}
+	// The front lets only hosts of the table in; here it is checked again,
+	// since everything below rests on it.
+	host := claims.NormalHost(state.ServerName)
+	if s.Table.Endpoints(host) == nil {
+		_ = tc.Close()
+		return
+	}
 	leaf := state.PeerCertificates[0]
 	serial := leaf.SerialNumber.Text(16)
 	principal, identityErr := Principal(leaf)
@@ -504,7 +530,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = tc.Close()
 		return
 	}
-	if reason := s.reserve(principal); reason != "" {
+	if reason := s.reserve(host, principal); reason != "" {
 		if !s.rare(reason + "\x00" + principal) {
 			_ = tc.Close()
 			return
@@ -521,7 +547,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = tc.Close()
 		return
 	}
-	defer s.unreserve(principal)
+	defer s.unreserve(host, principal)
 
 	g := newGuard(tc)
 	ys, err := yamux.Server(g, s.yamuxConfig())
@@ -547,10 +573,11 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 
 	sess := &routing.Session{
 		ID:        fmt.Sprintf("%s#%d", principal, s.ids.Add(1)),
+		Host:      host,
 		Principal: principal,
 		Serial:    serial,
 		Open: func() (net.Conn, error) {
-			if !s.streamRoom(ys, principal) {
+			if !s.streamRoom(ys, host, principal) {
 				return nil, routing.ErrStreamsFull
 			}
 			st, err := ys.OpenStream()
@@ -595,7 +622,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 			return
 		}
 		s.log().Info("a claiming session ended", "event", "session-end", "session", sess.ID,
-			"principal", sess.Principal, "instance", l.Instance, "serial", sess.Serial, "service", l.Service,
+			"host", sess.Host, "principal", sess.Principal, "instance", l.Instance, "serial", sess.Serial, "service", l.Service,
 			"logLinesSuppressed", c.suppressed, "droppedCookies", cookies, "droppedHeaders", headers)
 	}()
 
@@ -698,8 +725,9 @@ func (s *Server) claim(c *conn, m Message) bool {
 		label.Instance = m.Instance
 	}
 	sess.SetLabel(label)
-	if !s.Table.Declares(sess.Principal) {
-		// An application with no public path in the table holds no session.
+	if !s.Table.Declares(sess.Host, sess.Principal) {
+		// An application with no path on this host holds no session here,
+		// whatever it has on another.
 		s.refuse(c, routing.NotDeclared, firstOr(m.Prefixes))
 		return false
 	}
@@ -732,7 +760,7 @@ func (s *Server) claim(c *conn, m Message) bool {
 		}
 		if reason == routing.NotDeclared {
 			// Say held-by-other when the table gives the prefix to another.
-			if r, p := s.check(sess.Principal, prefixes); r != "" {
+			if r, p := s.check(sess.Host, sess.Principal, prefixes); r != "" {
 				reason, refused = r, p
 			}
 		}
@@ -756,7 +784,7 @@ func (s *Server) claim(c *conn, m Message) bool {
 		c.held, c.label = held, labels
 		if s.newClaim(sess.Principal, sess.Serial, held) {
 			s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
-				"principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
+				"host", sess.Host, "principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
 				"version", label.Version, "prefixes", strings.Join(prefixes, ","))
 		}
 		s.handOver(sess, prefixes)
@@ -788,7 +816,7 @@ func (s *Server) claim(c *conn, m Message) bool {
 func (s *Server) handOver(sess *routing.Session, prefixes []string) {
 	own := sess.Label().Instance
 	for _, p := range prefixes {
-		for _, other := range s.Registry.Holders(p) {
+		for _, other := range s.Registry.Holders(sess.Host, p) {
 			if other == sess || other.Principal != sess.Principal {
 				continue
 			}
@@ -800,7 +828,7 @@ func (s *Server) handOver(sess *routing.Session, prefixes []string) {
 				break // this pair of certificates was logged last
 			}
 			s.log().Info("a hand-over: another task of the application joined a held prefix", "event", "handover",
-				"principal", sess.Principal, "prefix", p, "from", theirs, "to", own,
+				"host", sess.Host, "principal", sess.Principal, "prefix", p, "from", theirs, "to", own,
 				"fromSerial", other.Serial, "toSerial", sess.Serial, "fromSession", other.ID, "toSession", sess.ID)
 			break
 		}
@@ -818,24 +846,22 @@ func (s *Server) refuse(c *conn, reason, prefix string) bool {
 	c.strikes++
 	if c.logs() {
 		l := c.session.Label()
-		s.log().Warn("refused a claim", "event", "refused", "session", c.session.ID, "principal", c.session.Principal,
+		s.log().Warn("refused a claim", "event", "refused", "session", c.session.ID, "host", c.session.Host, "principal", c.session.Principal,
 			"instance", l.Instance, "serial", c.session.Serial, "service", l.Service, "reason", reason, "prefix", short(prefix))
 	}
 	return c.send(Message{Op: "refused", Reason: reason, Prefix: prefix}) == nil
 }
 
 // check finds the first prefix the table in force does not give to
-// principal, and why.
-func (s *Server) check(principal string, prefixes []string) (reason, prefix string) {
+// principal on host, and why.
+func (s *Server) check(host, principal string, prefixes []string) (reason, prefix string) {
 	for _, p := range prefixes {
-		if s.Table.Granted(principal, p) {
+		if s.Table.Granted(host, principal, p) {
 			continue
 		}
-		if s.Table != nil {
-			for _, cl := range s.Table.Claims {
-				if cl.Principal != principal && routing.Overlaps(cl.Prefix, p) {
-					return routing.HeldByOther, p
-				}
+		for _, e := range s.Table.Endpoints(host) {
+			if e.Principal != principal && routing.Overlaps(e.Path, p) {
+				return routing.HeldByOther, p
 			}
 		}
 		return routing.NotDeclared, p
@@ -899,9 +925,10 @@ func (s *Server) yamuxConfig() *yamux.Config {
 }
 
 // streamRoom tells whether ys may open one more stream: below the cap of
-// one session and of all sessions together. A stream counts from its open
+// one session, of one application and of all sessions together, where each
+// host has a reserved part (package fair). A stream counts from its open
 // until yamux drops it, so a stream the service leaves open still counts.
-func (s *Server) streamRoom(ys *yamux.Session, principal string) bool {
+func (s *Server) streamRoom(ys *yamux.Session, host, principal string) bool {
 	maxAll, maxOne := s.MaxStreams, s.MaxStreamsPerSession
 	maxPrincipal := s.MaxStreamsPerPrincipal
 	if maxPrincipal <= 0 {
@@ -919,15 +946,15 @@ func (s *Server) streamRoom(ys *yamux.Session, principal string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	total, own := 0, 0
+	pool, own := fair.New(maxAll, s.Table.Names()), 0
 	for _, c := range s.conns {
-		n := c.yamux.NumStreams() - 1
-		total += n
+		n := max(0, c.yamux.NumStreams()-1)
+		pool.Take(c.session.Host, n)
 		if c.session.Principal == principal {
 			own += n
 		}
 	}
-	return total < maxAll && own < maxPrincipal
+	return pool.Room(host) && own < maxPrincipal
 }
 
 func orEmpty(p []string) []string {

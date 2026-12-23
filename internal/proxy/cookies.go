@@ -18,9 +18,9 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
-// Claim cookies. Every claimant shares the public host, and every other
-// host of the domain can plant a cookie of any name for it (Domain=<the
-// parent>). So public-ingress never forwards a cookie because of its name:
+// Claim cookies. The claimants of a host share it, and every other host of
+// the domain, another project's too, can plant a cookie of any name for it
+// (Domain=<the parent>). So public-ingress never forwards a cookie because of its name:
 //
 //   - It sets one browser cookie itself, BrowserCookie, a random 128-bit
 //     secret, host-only with the __Host- prefix: a browser takes such a
@@ -28,13 +28,15 @@ import (
 //   - A service's cookie is written as
 //     __Secure-qp<hash of the prefix>-<name>=<issued>.<MAC>.<value> with
 //     Path=<prefix>, so one claim's cookies never go with another's
-//     requests. The MAC covers the key, the claim, the name, the value, the
-//     browser secret and the issue time.
+//     requests. The MAC covers the key, the host, the claim, the name, the
+//     value, the browser secret and the issue time.
 //   - A request's claim cookie is forwarded, as <name>=<value>, only when
 //     the browser secret is present and the MAC holds with it, and it is
 //     at most CookieMaxAge old. So a cookie copied into another browser
 //     (planted there by another host) does not pass. The browser secret
 //     never reaches a service.
+//   - Both MACs cover the host: all hosts have one key, and a secret or a
+//     cookie made for one project's host is worth nothing on another's.
 
 // BrowserCookie is the name of public-ingress's own browser secret.
 const BrowserCookie = "__Host-qpb"
@@ -69,8 +71,7 @@ func cookieMarker(prefix string) string {
 
 // KeysFromCertificate derives the MAC key from the private key of the
 // public certificate: stable across restarts. Every holder of that key can
-// forge claim cookies; with the wildcard certificate that is every service
-// deployed with `tls: wildcard` (README, "Cookies"). When the
+// forge claim cookies of every host (README, "Cookies"). When the
 // certificate is renewed with a new key, the key before is kept as well
 // (it verifies, it does not sign) until the process ends.
 func KeysFromCertificate(src certsource.CertSource) func() [][]byte {
@@ -111,9 +112,9 @@ func (h *Handler) keys() [][]byte {
 	return [][]byte{h.randomKey}
 }
 
-func cookieMAC(key []byte, prefix, name, value, browser, issued string) string {
+func cookieMAC(key []byte, host, prefix, name, value, browser, issued string) string {
 	m := hmac.New(sha256.New, key)
-	for _, p := range []string{prefix, name, value, browser, issued} {
+	for _, p := range []string{host, prefix, name, value, browser, issued} {
 		m.Write([]byte(p))
 		m.Write([]byte{0})
 	}
@@ -130,7 +131,7 @@ func cookieMAC(key []byte, prefix, name, value, browser, issued string) string {
 // secret (its own browser's) can still plant it; a value it made up never
 // counts. With no secret none of the request's claim cookies passes, and
 // the answer sets a new one.
-func (h *Handler) browserSecret(lines []string) (secret string, renew bool) {
+func (h *Handler) browserSecret(lines []string, host string) (secret string, renew bool) {
 	n := 0
 	for _, line := range lines {
 		for _, part := range strings.Split(line, ";") {
@@ -141,14 +142,15 @@ func (h *Handler) browserSecret(lines []string) (secret string, renew bool) {
 			}
 		}
 	}
-	if n != 1 || !h.secretValid(secret) {
+	if n != 1 || !h.secretValid(host, secret) {
 		return "", n > 0
 	}
 	return secret, false
 }
 
-// secretValid tells whether v is a browser secret made with one of the keys.
-func (h *Handler) secretValid(v string) bool {
+// secretValid tells whether v is a browser secret made for host with one of
+// the keys.
+func (h *Handler) secretValid(host, v string) bool {
 	if len(v) != secretLen || !base64url(v) {
 		return false
 	}
@@ -157,16 +159,16 @@ func (h *Handler) secretValid(v string) bool {
 		return false
 	}
 	for _, k := range h.keys() {
-		if hmac.Equal(raw[16:], secretMAC(k, raw[:16])) {
+		if hmac.Equal(raw[16:], secretMAC(k, host, raw[:16])) {
 			return true
 		}
 	}
 	return false
 }
 
-func secretMAC(key, random []byte) []byte {
+func secretMAC(key []byte, host string, random []byte) []byte {
 	m := hmac.New(sha256.New, key)
-	m.Write([]byte("public-ingress browser secret v1\x00"))
+	m.Write([]byte("public-ingress browser secret v1\x00" + host + "\x00"))
 	m.Write(random)
 	return m.Sum(nil)[:16]
 }
@@ -188,7 +190,7 @@ func base64url(v string) bool {
 // does not declare (claims.MaxCookies: the declared names bound what the
 // public host can hold in a browser's jar).
 func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []string {
-	declared := h.declared(a.prefix)
+	declared := h.declared(a.host, a.prefix)
 	var out []string
 	refused := ""
 	browser := a.browser
@@ -215,10 +217,10 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 			continue
 		}
 		if browser == "" {
-			browser = h.newSecret()
+			browser = h.newSecret(a.host)
 		}
 		built := &http.Cookie{Name: cookieMarker(a.prefix) + c.Name,
-			Value: issued + "." + cookieMAC(h.keys()[0], a.prefix, c.Name, c.Value, browser, issued) + "." + c.Value,
+			Value: issued + "." + cookieMAC(h.keys()[0], a.host, a.prefix, c.Name, c.Value, browser, issued) + "." + c.Value,
 			Path:  a.prefix, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: c.MaxAge, Expires: c.Expires}
 		if c.SameSite == http.SameSiteStrictMode {
 			built.SameSite = http.SameSiteStrictMode
@@ -229,10 +231,13 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 		}
 		out = append(out, built.String())
 	}
-	if a.renew && browser == "" && len(h.keys()) > 0 {
-		browser = h.newSecret()
+	// A path that declares no cookies sets none at all, so the cookies of all
+	// hosts together stay within the budget (claims.MaxCookies).
+	renew := a.renew && len(declared) > 0 && len(h.keys()) > 0
+	if renew && browser == "" {
+		browser = h.newSecret(a.host)
 	}
-	if len(out) > 0 || a.renew {
+	if len(out) > 0 || renew {
 		// Sent again with every answer that sets a claim cookie, so it
 		// lives as long as they may.
 		secret := &http.Cookie{Name: BrowserCookie, Value: browser, Path: "/", Secure: true, HttpOnly: true,
@@ -241,26 +246,26 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 	}
 	if refused != "" && sess.FirstWarning(routing.WarnCookie) {
 		h.log().Warn("dropped a Set-Cookie public-ingress does not rewrite; later ones of this session are counted in its session-end line",
-			"session", sess.ID, "serial", sess.Serial, "prefix", a.prefix, "cookie", cut(refused, 64))
+			"session", sess.ID, "serial", sess.Serial, "host", a.host, "prefix", a.prefix, "cookie", cut(refused, 64))
 	}
 	return out
 }
 
-// declared are the cookie names the claim table gives prefix.
-func (h *Handler) declared(prefix string) []string {
+// declared are the cookie names the endpoint table gives prefix on host.
+func (h *Handler) declared(host, prefix string) []string {
 	if h.Table == nil {
 		return nil
 	}
-	return h.Table().Cookies(prefix)
+	return h.Table().Cookies(host, prefix)
 }
 
-// newSecret is 16 random bytes and their MAC under the signing key.
-func (h *Handler) newSecret() string {
+// newSecret is 16 random bytes and their MAC for host under the signing key.
+func (h *Handler) newSecret(host string) string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		panic("public-ingress: no random bytes for a browser secret: " + err.Error())
 	}
-	return base64.RawURLEncoding.EncodeToString(append(b, secretMAC(h.keys()[0], b)...))
+	return base64.RawURLEncoding.EncodeToString(append(b, secretMAC(h.keys()[0], host, b)...))
 }
 
 // issuedAt writes t as Unix seconds in base 36, padded to issuedLen.
@@ -280,20 +285,20 @@ func strictCookie(c *http.Cookie) bool {
 	return isToken(c.Name) && cookieValue(c.Value)
 }
 
-// requestCookies builds the Cookie header for the service of prefix from
+// requestCookies builds the Cookie header for the service of prefix on host from
 // the browser's: only claim cookies that verify (see the top of this
 // file), as name=value, none of a name that comes twice, at most maxRequestCookies
 // and maxRequestCookieBytes (the rest is dropped, the request still goes).
 // Pairs are split at ";" and trimmed of SP and HTAB only, as a browser
 // does; the marker is matched on the raw name. "" when none is left.
-func (h *Handler) requestCookies(lines []string, prefix string, now time.Time) string {
-	browser, _ := h.browserSecret(lines)
+func (h *Handler) requestCookies(lines []string, host, prefix string, now time.Time) string {
+	browser, _ := h.browserSecret(lines, host)
 	if browser == "" {
 		return ""
 	}
 	marker := cookieMarker(prefix)
 	keys := h.keys()
-	declared := h.declared(prefix)
+	declared := h.declared(host, prefix)
 	// A name that comes more than once passes not at all: another host may
 	// have planted one of them, and which comes first is its choice.
 	type pair struct{ name, value string }
@@ -329,7 +334,7 @@ func (h *Handler) requestCookies(lines []string, prefix string, now time.Time) s
 		}
 		valid := false
 		for _, k := range keys {
-			if hmac.Equal([]byte(mac), []byte(cookieMAC(k, prefix, name, val, browser, issued))) {
+			if hmac.Equal([]byte(mac), []byte(cookieMAC(k, host, prefix, name, val, browser, issued))) {
 				valid = true
 			}
 		}

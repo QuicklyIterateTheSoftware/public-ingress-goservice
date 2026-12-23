@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 )
@@ -39,6 +40,9 @@ type Limits struct {
 	// with at most MaxStreams requests waiting, then answers 503. While it
 	// waits it may end one older, slow request (see take). Every request
 	// also ends by MaxDuration and by MinRate.
+	//
+	// The hosts of the endpoint table share MaxStreams, and the places in
+	// the queue, by package fair: each has a reserved part no other can take.
 	MaxStreams           int
 	MaxStreamsPerSession int
 	MaxStreamsPerSource  int
@@ -135,8 +139,8 @@ func unit(sources []string) string {
 // slots counts the forwarded requests.
 type slots struct {
 	mu           sync.Mutex
-	running      int
-	waiting      int
+	pool         *fair.Pool // the running requests, per host
+	waiting      *fair.Pool // the waiting ones, per host
 	perSess      map[*routing.Session]int
 	perPrincipal map[string]int
 	perSource    map[string]int // every key of every place's sources
@@ -145,7 +149,7 @@ type slots struct {
 	freed        chan struct{} // closed and replaced when a place frees
 	lastWarn     time.Time
 	lastEvict    time.Time            // the last evicted line
-	lastEvicted  time.Time            // the last eviction
+	lastEvicted  map[string]time.Time // the last eviction per waiter's host
 	evictedFor   map[string]time.Time // the last eviction per waiter address
 }
 
@@ -164,8 +168,9 @@ type place struct {
 // errEvicted ends a stalled request to make room for another (see take).
 var errEvicted = errors.New("ended to make room: the request stalled on its client")
 
-// The eviction's rate limits: at most one request ended per evictEvery in
-// all, and per evictEveryPerSource for the waiters of one client address.
+// The eviction's rate limits: at most one request ended per evictEvery for
+// the waiters of one host, and per evictEveryPerSource for those of one
+// client address.
 const (
 	evictEvery          = 100 * time.Millisecond
 	evictEveryPerSource = time.Second
@@ -182,10 +187,11 @@ const (
 // has in full while it waits for the service's answer. The ended request must hold a place that the waiter
 // can then take, so it must be in every scope that blocks the waiter: the
 // same session when the session is full, the same application when that
-// is full; when only the total is full, it is in the waiter's own
-// application, or in an application above its share while the waiter's is
-// below its share (the share is all places over the applications holding
-// any).
+// is full; when only the total is full for the waiter's host, it is in the
+// waiter's own application, in an application of the same host above its
+// share while the waiter's is below its share (the share is the host's
+// places over its applications holding any), or on a host that holds more
+// than its reserved places and more than the waiter's host (fair.Pool.Yields).
 //
 // Every cap is checked when a request takes its place, and only then: in
 // all, per session, per application, per address (an IPv4 address; an
@@ -223,7 +229,7 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 		if source != "" && (s.perScope[keySess] >= scopeSess || s.perScope[keyPrincipal] >= scopePrincipal) {
 			return false
 		}
-		return s.running < maxAll && s.perSess[sess] < maxSess && s.perPrincipal[sess.Principal] < maxPrincipal
+		return s.pool.Room(sess.Host) && s.perSess[sess] < maxSess && s.perPrincipal[sess.Principal] < maxPrincipal
 	}
 	// ownFull tells whether the waiter's own address is at a cap: then it
 	// ends nothing. The caller holds mu.
@@ -236,7 +242,7 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 		pl := &place{sess: sess, sources: sources, start: time.Now(), cancel: cancel}
 		pl.prog.last = pl.start
 		s.places[pl] = true
-		s.running++
+		s.pool.Take(sess.Host, 1)
 		s.perSess[sess]++
 		s.perPrincipal[sess.Principal]++
 		for _, k := range sources {
@@ -247,23 +253,23 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 			s.perScope[keyPrincipal]++
 		}
 		if waited {
-			s.waiting--
+			s.waiting.Give(sess.Host)
 		}
 		return pl
 	}
 	// steal ends a victim, if one may be ended now, and takes its place.
 	// The caller holds mu.
 	steal := func() (*place, *place) {
-		if ownFull() || !s.mayEvict(source, time.Now()) {
+		if ownFull() || !s.mayEvict(sess.Host, source, time.Now()) {
 			return nil, nil
 		}
-		victim := s.victim(sess, maxAll, maxPrincipal, maxSess, window, floor)
+		victim := s.victim(sess, maxPrincipal, maxSess, window, floor)
 		if victim == nil {
 			return nil, nil
 		}
 		victim.evicting = true
 		now := time.Now()
-		s.lastEvicted = now
+		s.lastEvicted[sess.Host] = now
 		if source != "" {
 			s.evictedFor[source] = now
 		}
@@ -280,6 +286,9 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 			s.perSess, s.perSource = map[*routing.Session]int{}, map[string]int{}
 			s.perPrincipal, s.places = map[string]int{}, map[*place]bool{}
 			s.evictedFor, s.perScope = map[string]time.Time{}, map[string]int{}
+			s.lastEvicted = map[string]time.Time{}
+			hosts := h.hosts()
+			s.pool, s.waiting = fair.New(maxAll, hosts), fair.New(maxAll, hosts)
 		}
 		if fits() {
 			pl := taken()
@@ -294,7 +303,7 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 		}
 		if !waited {
 			// A full queue answers 503 at once.
-			if s.waiting >= maxAll {
+			if !s.waiting.Room(sess.Host) {
 				s.mu.Unlock()
 				if victim != nil {
 					h.evict(victim, sess)
@@ -302,7 +311,7 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 				h.refused(sess, maxAll, maxSess, maxSource)
 				return nil, false
 			}
-			s.waiting++
+			s.waiting.Take(sess.Host, 1)
 			waited = true
 			timer = time.NewTimer(orDefault(h.QueueWait, 2*time.Second))
 		}
@@ -324,14 +333,14 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 		case <-timer.C:
 			retry.Stop()
 			s.mu.Lock()
-			s.waiting--
+			s.waiting.Give(sess.Host)
 			s.mu.Unlock()
 			h.refused(sess, maxAll, maxSess, maxSource)
 			return nil, false
 		case <-ctx.Done():
 			retry.Stop()
 			s.mu.Lock()
-			s.waiting--
+			s.waiting.Give(sess.Host)
 			s.mu.Unlock()
 			return nil, false
 		}
@@ -339,9 +348,9 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 }
 
 // mayEvict tells whether the rate limits allow an eviction now for a
-// waiter from source. The caller holds mu.
-func (s *slots) mayEvict(source string, now time.Time) bool {
-	if now.Sub(s.lastEvicted) < evictEvery {
+// waiter on host from source. The caller holds mu.
+func (s *slots) mayEvict(host, source string, now time.Time) bool {
+	if now.Sub(s.lastEvicted[host]) < evictEvery {
 		return false
 	}
 	if source != "" && now.Sub(s.evictedFor[source]) < evictEveryPerSource {
@@ -386,18 +395,26 @@ func scopeKeys(sess *routing.Session, unit string) (string, string) {
 
 // stalledVictim picks the stalled request whose place the waiter of sess
 // can take (see take), or nil. The caller holds mu.
-func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int, window time.Duration, floor int64) *place {
+func (s *slots) victim(sess *routing.Session, maxPrincipal, maxSess int, window time.Duration, floor int64) *place {
 	principal := sess.Principal
 	sessFull := s.perSess[sess] >= maxSess
 	principalFull := s.perPrincipal[principal] >= maxPrincipal
-	allFull := s.running >= maxAll
+	// Full for the waiter's host: the free places are other hosts' own.
+	allFull := !s.pool.Room(sess.Host)
 	share := 0
+	var here map[string]int // the applications' places on the waiter's host
 	if allFull {
-		holders := len(s.perPrincipal)
-		if s.perPrincipal[principal] == 0 {
+		here = map[string]int{}
+		for p := range s.places {
+			if p.sess.Host == sess.Host {
+				here[p.sess.Principal]++
+			}
+		}
+		holders := len(here)
+		if here[principal] == 0 {
 			holders++
 		}
-		share = max(1, maxAll/holders)
+		share = max(1, s.pool.Used(sess.Host)/holders)
 	}
 	now := time.Now()
 	var pick *place
@@ -410,8 +427,10 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 			continue
 		case principalFull && p.sess.Principal != principal:
 			continue
-		case allFull && p.sess.Principal != principal &&
-			(s.perPrincipal[principal] >= share || s.perPrincipal[p.sess.Principal] <= share):
+		case allFull && !s.pool.Yields(p.sess.Host, sess.Host):
+			continue
+		case allFull && p.sess.Host == sess.Host && p.sess.Principal != principal &&
+			(here[principal] >= share || here[p.sess.Principal] <= share):
 			continue
 		}
 		kind := p.prog.stalled(now, now.Sub(p.start), window, floor, floor/8)
@@ -421,7 +440,7 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 		// Preferred: stalled on its client over the fallback; then one of
 		// an application above its share; then the oldest.
 		over := 0
-		if s.perPrincipal[p.sess.Principal] > max(1, maxAll/max(1, len(s.perPrincipal))) {
+		if s.perPrincipal[p.sess.Principal] > max(1, s.pool.Total()/max(1, len(s.perPrincipal))) {
 			over++
 		}
 		switch {
@@ -445,12 +464,12 @@ func (h *Handler) evict(victim *place, waiting *routing.Session) {
 	if warn {
 		s.lastEvict = time.Now()
 	}
-	running := s.running
+	running := s.pool.Running()
 	s.mu.Unlock()
 	if warn {
 		h.log().Warn("ended a request stalled on its client to make room", "event", "evicted", "reason", "stalled",
-			"principal", victim.sess.Principal, "session", victim.sess.ID, "age", time.Since(victim.start).Round(time.Millisecond).String(),
-			"for", waiting.Principal, "running", running)
+			"host", victim.sess.Host, "principal", victim.sess.Principal, "session", victim.sess.ID, "age", time.Since(victim.start).Round(time.Millisecond).String(),
+			"for", waiting.Principal, "forHost", waiting.Host, "running", running)
 	}
 }
 
@@ -584,7 +603,7 @@ func (p *progress) stalled(now time.Time, age, window time.Duration, floor, minR
 func (h *Handler) refused(sess *routing.Session, maxAll, maxSess, maxSource int) {
 	s := &h.slots
 	s.mu.Lock()
-	running, onSession := s.running, s.perSess[sess]
+	running, onHost, onSession := s.pool.Running(), s.pool.Used(sess.Host), s.perSess[sess]
 	warn := time.Since(s.lastWarn) >= 10*time.Second
 	if warn {
 		s.lastWarn = time.Now()
@@ -593,7 +612,7 @@ func (h *Handler) refused(sess *routing.Session, maxAll, maxSess, maxSource int)
 	h.Stats.StreamRefused()
 	if warn {
 		h.log().Warn("too many forwarded requests; answered 503", "event", "refused", "reason", "too-many-requests",
-			"running", running, "max", maxAll, "session", sess.ID, "onSession", onSession,
+			"running", running, "max", maxAll, "host", sess.Host, "onHost", onHost, "session", sess.ID, "onSession", onSession,
 			"maxPerSession", maxSess, "maxPerSource", maxSource)
 	}
 }
@@ -666,7 +685,7 @@ func (s *slots) giveLocked(p *place) bool {
 	}
 	p.given = true
 	delete(s.places, p)
-	s.running--
+	s.pool.Give(p.sess.Host)
 	if s.perSess[p.sess]--; s.perSess[p.sess] <= 0 {
 		delete(s.perSess, p.sess)
 	}
@@ -848,5 +867,8 @@ func (h *Handler) log() *slog.Logger {
 func (h *Handler) InUse() int {
 	h.slots.mu.Lock()
 	defer h.slots.mu.Unlock()
-	return h.slots.running
+	if h.slots.pool == nil {
+		return 0
+	}
+	return h.slots.pool.Running()
 }
