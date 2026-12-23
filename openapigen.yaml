@@ -1,0 +1,4 @@
+# Routes registered by hand, each with its reason. qits-integrations-golib's openapigen check reads this.
+exceptions:
+  - route: /q/
+    reason: health probes for the container's own check; the service has no API of its own and no OpenAPI document
