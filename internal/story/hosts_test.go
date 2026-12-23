@@ -506,6 +506,68 @@ func TestAProjectCannotTakeAnothersRequests(t *testing.T) {
 	}
 }
 
+// A visitor whose allowance one project used up is served by another: a
+// page of a project may send its own host requests without end, from the
+// visitor's address. First by long requests, then by many.
+func TestAVisitorBlockedOnOneHostIsServedOnAnother(t *testing.T) {
+	o := twoHosts()
+	o.sharedSources = false // the per-address limits act, with their defaults
+	o.queueWait = 100 * time.Millisecond
+	e := start(t, o)
+	var running atomic.Int32
+	for range 3 { // three replicas, so no cap of a session or an application is the first
+		hostile, err := e.dialHost(t, "qits-githost-goservice", publicHost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostile.Serve(counting(pollService, &running))
+		mustClaim(t, hostile, "/shared", "/git")
+	}
+	other, err := e.dialHost(t, "nodes-control", nodesHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Serve(echo("nodes-control"))
+	mustClaim(t, other, "/join")
+	_, port, _ := net.SplitHostPort(e.addr)
+	visitor := e.client("", true, nil)
+	status := func(host, path string) int {
+		res, _ := ask(t, visitor, "https://"+host+":"+port+path, "")
+		return res.StatusCode
+	}
+
+	for range 40 {
+		go func() {
+			if res, err := visitor.Get("https://" + publicHost + ":" + port + "/shared/poll"); err == nil {
+				res.Body.Close()
+			}
+		}()
+	}
+	time.Sleep(500 * time.Millisecond)
+	if n := running.Load(); n != 8 {
+		t.Fatalf("the visitor's address holds %d requests on the hostile host, want 8", n)
+	}
+	if got := status(publicHost, "/shared/x"); got != http.StatusServiceUnavailable {
+		t.Errorf("one more request there: %d, want 503", got)
+	}
+	if got := status(nodesHost, "/join"); got != http.StatusOK {
+		t.Errorf("the other project's host: %d, want 200", got)
+	}
+
+	limited := false
+	for range 300 {
+		limited = limited || status(publicHost, "/none") == http.StatusTooManyRequests
+	}
+	if !limited {
+		t.Error("300 requests at once were not limited")
+	}
+	for range 20 {
+		if got := status(nodesHost, "/join"); got != http.StatusOK {
+			t.Fatalf("after the hostile host's rate was used up, the other answered %d, want 200", got)
+		}
+	}
+}
+
 // In a browser: a page of one host fetches from another. Chrome may try it on
 // the connection it has (one address, one wildcard certificate); after the
 // 421 it asks again on a connection of its own, and the right service

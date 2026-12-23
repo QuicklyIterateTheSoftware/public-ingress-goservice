@@ -143,6 +143,14 @@ func runChrome(bin string, args []string) (string, bool, error) {
 	reaper.Do(func() { _ = setSubreaper() })
 	var out strings.Builder
 	cmd := exec.Command(bin, args...)
+	// The pages are on loopback. A web proxy of the machine (HTTPS_PROXY, as
+	// in a workspace) does not reach them, and Chrome would ask it: the
+	// headless shell ignores --no-proxy-server. Without its variables the
+	// only proxy is a --proxy-server flag.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		name, _, _ := strings.Cut(kv, "=")
+		return strings.HasSuffix(strings.ToLower(name), "_proxy")
+	})
 	cmd.Stdout = &out
 	cmd.Stderr = &lastBytes{n: 2048}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

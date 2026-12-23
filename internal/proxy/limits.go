@@ -24,14 +24,15 @@ import (
 type Limits struct {
 	// MaxStreams caps the requests forwarded at once (default 64),
 	// MaxStreamsPerSession those on one claiming session (default 16) and
-	// MaxStreamsPerSource those from one client address (default 8; an
-	// IPv6 address counts by its /64, and its /56 and /48 may hold twice
-	// and four times as many). Each forwarded request can hold a yamux
-	// receive window (256 KiB).
+	// MaxStreamsPerSource those from one client address on one host
+	// (default 8; an IPv6 address counts by its /64, and its /56 and /48
+	// may hold twice as many). Over all hosts an address may hold twice
+	// that (runningCaps). Each forwarded request can hold a yamux receive
+	// window (256 KiB).
 	//
 	// 8 of 64: a browser rarely has more than 6 requests in flight to one
-	// host, so 8 serves one user, and 8 addresses are needed to fill every
-	// place. Inside each scope an address (an IPv4 address, an IPv6 /48)
+	// host, so 8 serves one user, and one host is filled by 8 addresses at
+	// least, all places by 4 that ask several hosts. Inside each scope an address (an IPv4 address, an IPv6 /48)
 	// holds at most a quarter of a session's places and a quarter of an
 	// application's, at least 2 (scopeShare): 4 of a session's 16, 8 of an
 	// application's 32 with the defaults.
@@ -143,14 +144,15 @@ type slots struct {
 	waiting      *fair.Pool // the waiting ones, per host
 	perSess      map[*routing.Session]int
 	perPrincipal map[string]int
-	perSource    map[string]int // every key of every place's sources
+	perSource    addrCounts     // every key of every place's sources
+	waitingFrom  addrCounts     // the waiting requests, by unit
 	perScope     map[string]int // per session and unit, per application and unit (scopeKeys)
 	places       map[*place]bool
 	freed        chan struct{} // closed and replaced when a place frees
 	lastWarn     time.Time
-	lastEvict    time.Time            // the last evicted line
-	lastEvicted  map[string]time.Time // the last eviction per waiter's host
-	evictedFor   map[string]time.Time // the last eviction per waiter address
+	lastEvict    time.Time             // the last evicted line
+	lastEvicted  map[string]time.Time  // the last eviction per waiter's host
+	evictedFor   map[addrKey]time.Time // the last eviction per waiter address and host
 }
 
 // place is one forwarded request's hold on a forwarding place.
@@ -170,7 +172,7 @@ var errEvicted = errors.New("ended to make room: the request stalled on its clie
 
 // The eviction's rate limits: at most one request ended per evictEvery for
 // the waiters of one host, and per evictEveryPerSource for those of one
-// client address.
+// client address on it.
 const (
 	evictEvery          = 100 * time.Millisecond
 	evictEveryPerSource = time.Second
@@ -194,8 +196,8 @@ const (
 // than its reserved places and more than the waiter's host (fair.Pool.Yields).
 //
 // Every cap is checked when a request takes its place, and only then: in
-// all, per session, per application, per address (an IPv4 address; an
-// IPv6 /64, /56 and /48 at once), and per address inside a session and
+// all, per session, per application, per address on this host and over all
+// hosts (an IPv4 address; an IPv6 /64, /56 and /48 at once), and per address inside a session and
 // inside an application (scopeShare).
 //
 // A waiter blocked by its own address's cap ends nothing. Evictions are
@@ -204,6 +206,7 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 	maxAll := orDefaultInt(h.MaxStreams, 64)
 	maxSess := orDefaultInt(h.MaxStreamsPerSession, 16)
 	maxSource := orDefaultInt(h.MaxStreamsPerSource, 8)
+	running, waiting := runningCaps(maxSource, maxAll), waitingCaps(maxAll)
 	source := unit(sources)
 	maxPrincipal := orDefaultInt(h.MaxStreamsPerPrincipal, max(1, maxAll/2))
 	scopeSess, scopePrincipal := scopeShare(maxSess), scopeShare(maxPrincipal)
@@ -221,10 +224,8 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 	// fits tells whether a place is free for this waiter. The caller
 	// holds mu.
 	fits := func() bool {
-		for i, k := range sources {
-			if s.perSource[k] >= maxSource<<i {
-				return false
-			}
+		if !s.perSource.room(sources, sess.Host, running) {
+			return false
 		}
 		if source != "" && (s.perScope[keySess] >= scopeSess || s.perScope[keyPrincipal] >= scopePrincipal) {
 			return false
@@ -234,7 +235,7 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 	// ownFull tells whether the waiter's own address is at a cap: then it
 	// ends nothing. The caller holds mu.
 	ownFull := func() bool {
-		return !s.sourcesFree(sources, maxSource) ||
+		return !s.perSource.room(sources, sess.Host, running) ||
 			source != "" && (s.perScope[keySess] >= scopeSess || s.perScope[keyPrincipal] >= scopePrincipal)
 	}
 	// taken books a place for this waiter. The caller holds mu.
@@ -245,15 +246,13 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 		s.pool.Take(sess.Host, 1)
 		s.perSess[sess]++
 		s.perPrincipal[sess.Principal]++
-		for _, k := range sources {
-			s.perSource[k]++
-		}
+		s.perSource.add(sources, sess.Host, 1)
 		if source != "" {
 			s.perScope[keySess]++
 			s.perScope[keyPrincipal]++
 		}
 		if waited {
-			s.waiting.Give(sess.Host)
+			s.unwait(sess.Host, sources)
 		}
 		return pl
 	}
@@ -271,7 +270,7 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 		now := time.Now()
 		s.lastEvicted[sess.Host] = now
 		if source != "" {
-			s.evictedFor[source] = now
+			s.evictedFor[addrKey{source, sess.Host}] = now
 		}
 		s.giveLocked(victim)
 		if !fits() { // cannot be: the victim was in every full scope
@@ -283,9 +282,9 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 	for {
 		s.mu.Lock()
 		if s.perSess == nil {
-			s.perSess, s.perSource = map[*routing.Session]int{}, map[string]int{}
+			s.perSess, s.perSource, s.waitingFrom = map[*routing.Session]int{}, addrCounts{}, addrCounts{}
 			s.perPrincipal, s.places = map[string]int{}, map[*place]bool{}
-			s.evictedFor, s.perScope = map[string]time.Time{}, map[string]int{}
+			s.evictedFor, s.perScope = map[addrKey]time.Time{}, map[string]int{}
 			s.lastEvicted = map[string]time.Time{}
 			hosts := h.hosts()
 			s.pool, s.waiting = fair.New(maxAll, hosts), fair.New(maxAll, hosts)
@@ -302,8 +301,9 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 			return pl, true
 		}
 		if !waited {
-			// A full queue answers 503 at once.
-			if !s.waiting.Room(sess.Host) {
+			// A full queue answers 503 at once, and so does one that the
+			// address holds its part of.
+			if !s.waiting.Room(sess.Host) || !s.waitingFrom.room(units(sources), sess.Host, waiting) {
 				s.mu.Unlock()
 				if victim != nil {
 					h.evict(victim, sess)
@@ -312,6 +312,7 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 				return nil, false
 			}
 			s.waiting.Take(sess.Host, 1)
+			s.waitingFrom.add(units(sources), sess.Host, 1)
 			waited = true
 			timer = time.NewTimer(orDefault(h.QueueWait, 2*time.Second))
 		}
@@ -333,18 +334,25 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 		case <-timer.C:
 			retry.Stop()
 			s.mu.Lock()
-			s.waiting.Give(sess.Host)
+			s.unwait(sess.Host, sources)
 			s.mu.Unlock()
 			h.refused(sess, maxAll, maxSess, maxSource)
 			return nil, false
 		case <-ctx.Done():
 			retry.Stop()
 			s.mu.Lock()
-			s.waiting.Give(sess.Host)
+			s.unwait(sess.Host, sources)
 			s.mu.Unlock()
 			return nil, false
 		}
 	}
+}
+
+// unwait takes a request of sources on host out of the queue. The caller
+// holds mu.
+func (s *slots) unwait(host string, sources []string) {
+	s.waiting.Give(host)
+	s.waitingFrom.add(units(sources), host, -1)
 }
 
 // mayEvict tells whether the rate limits allow an eviction now for a
@@ -353,7 +361,7 @@ func (s *slots) mayEvict(host, source string, now time.Time) bool {
 	if now.Sub(s.lastEvicted[host]) < evictEvery {
 		return false
 	}
-	if source != "" && now.Sub(s.evictedFor[source]) < evictEveryPerSource {
+	if source != "" && now.Sub(s.evictedFor[addrKey{source, host}]) < evictEveryPerSource {
 		return false
 	}
 	if len(s.evictedFor) > 4096 {
@@ -361,17 +369,6 @@ func (s *slots) mayEvict(host, source string, now time.Time) bool {
 			if now.Sub(t) >= evictEveryPerSource {
 				delete(s.evictedFor, k)
 			}
-		}
-	}
-	return true
-}
-
-// sourcesFree tells whether none of sources is at its cap. The caller
-// holds mu.
-func (s *slots) sourcesFree(sources []string, maxSource int) bool {
-	for i, k := range sources {
-		if s.perSource[k] >= maxSource<<i {
-			return false
 		}
 	}
 	return true
@@ -692,11 +689,8 @@ func (s *slots) giveLocked(p *place) bool {
 	if s.perPrincipal[p.sess.Principal]--; s.perPrincipal[p.sess.Principal] <= 0 {
 		delete(s.perPrincipal, p.sess.Principal)
 	}
-	for _, k := range p.sources {
-		if s.perSource[k]--; s.perSource[k] <= 0 {
-			delete(s.perSource, k)
-		}
-	}
+	s.perSource.add(p.sources, p.sess.Host, -1)
+
 	if u := unit(p.sources); u != "" {
 		ks, kp := scopeKeys(p.sess, u)
 		for _, k := range []string{ks, kp} {

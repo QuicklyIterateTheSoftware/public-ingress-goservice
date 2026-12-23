@@ -113,8 +113,10 @@ type Config struct {
 	// application can hold every place.
 	MaxRequestsPerPrincipal int
 	// MaxRequestsPerSource caps the forwarded requests of one client
-	// address (QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE, default 8), with the
-	// same caveat as MaxConnectionsPerSource.
+	// address on one host (QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE, default 8,
+	// at most a quarter of MaxRequests), with the same caveat as
+	// MaxConnectionsPerSource. Over all hosts an address holds twice as
+	// many, so at most half of MaxRequests.
 	MaxRequestsPerSource int
 	// MaxRequestDuration ends every forwarded request this long after it
 	// started (QITS_PUBLIC_MAX_REQUEST_DURATION, default 5m, at most 1h).
@@ -277,7 +279,7 @@ func Load() (Config, error) {
 		return c, errors.New("QITS_PUBLIC_CLIENT_ADDRESSES is removed: public-ingress needs every client's own address " +
 			"and publishes in host mode only (publish_mode: host); unset it")
 	}
-	if c.MaxRequestsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", 8, 1024); err != nil {
+	if c.MaxRequestsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", 8, max(c.MaxRequests/4, 1)); err != nil {
 		return c, err
 	}
 	if c.MaxRequestDuration, err = durationAtMost("QITS_PUBLIC_MAX_REQUEST_DURATION", 5*time.Minute, time.Hour); err != nil {
@@ -433,7 +435,7 @@ const (
 	costLeftOpen     = 256 << 10
 	costHeld         = 64 << 10
 	costBase         = 24 << 20
-	costRates        = 6 << 20 // the per-address request rates: 30 000 buckets of about 200 bytes (proxy)
+	costRates        = 8 << 20 // the per-address request rates: 30 000 buckets of about 260 bytes (proxy)
 	MemoryLimitShare = 85      // percent of the container's memory for the Go heap's soft limit
 )
 
@@ -450,11 +452,11 @@ const (
 //	 64 left open   × 256 KiB   16 MiB
 //	 64 held        ×  64 KiB    4 MiB
 //	base                        24 MiB
-//	request rates                6 MiB
-//	total                      ~257 MiB
+//	request rates                8 MiB
+//	total                      ~259 MiB
 //
 // The soft limit is 85 % of the container's memory: 272 MiB of the 320 MiB
-// the deployment declares, so the worst case leaves 15 MiB for the
+// the deployment declares, so the worst case leaves 13 MiB for the
 // collector inside the limit and 48 MiB outside it.
 //
 // The number of hosts does not change it: they share each limit (package

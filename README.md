@@ -145,15 +145,19 @@ that the host's table does not name takes nothing of the host's part.
   it has none. The service logs
   a WARN then. Raise the limits and the memory before that.
 - These have a limit for each application or address too: 32 requests and 16 sessions for an
-  application, 16 requests for a session; 8 requests, 32 connections and 50 requests a second for a
-  client address. One address holds at most a quarter of an application or a session. A few addresses
-  can therefore fill one application, but not another project. More than that needs protection in
-  front of the node.
+  application, 16 requests for a session, 32 connections for a client address. One address holds at
+  most a quarter of an application or a session. A few addresses can therefore fill one application,
+  but not another project. More than that needs protection in front of the node.
+- **A client address has its allowance on each host, and twice that over all hosts**: 8 requests at
+  once and 50 a second (100 in a burst) on one host, 16 and 100 (200) in all. An IPv6 address counts by
+  its /64. A /56 and a /48 may hold 16 requests on one host and 32 in all. So a page of one project
+  that sends requests without end does not use up its visitor's allowance on another project's host.
+  Of the requests that wait, one address holds at most a quarter on one host and half in all.
 - Before the TLS handshake ends, the name is only what the client says. So handshakes (256) and
   waiting registrations (512) are shared by client address, not by project. A workload on the same
   node as a service can delay that service's registration.
 
-**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~257 MiB. The number of
+**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~259 MiB. The number of
 hosts does not change it. The deployment has `memory: 320m`. The service sets the Go heap's soft limit
 to 85 % of that and refuses to start when the worst case does not fit.
 
@@ -203,7 +207,7 @@ names start with `QITS_PUBLIC_`, as in qits-public.
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold after a start. |
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task to the services. |
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often `summary` is written. |
-| `QITS_PUBLIC_MAX_REQUESTS`, `_PER_PRINCIPAL`, `_PER_SESSION`, `_PER_SOURCE` | `64`, `32`, `16`, `8` | Forwarded requests at once. |
+| `QITS_PUBLIC_MAX_REQUESTS`, `_PER_PRINCIPAL`, `_PER_SESSION`, `_PER_SOURCE` | `64`, `32`, `16`, `8` | Forwarded requests at once. `_PER_SOURCE` is for one address on one host, at most a quarter of all. |
 | `QITS_PUBLIC_MAX_CONNECTIONS`, `_PER_SOURCE` | `256`, `32` | Public connections. |
 | `QITS_PUBLIC_MAX_SESSIONS`, `_PER_PRINCIPAL` | `128`, `16` | Sessions of services. |
 | `QITS_PUBLIC_MAX_HANDSHAKES`, `_PER_SOURCE` | `256`, `16` | TLS handshakes at once. |
@@ -225,7 +229,7 @@ names start with `QITS_PUBLIC_`, as in qits-public.
 - `internal/story` runs the whole service in one process with two test CAs and small services.
   `hosts_test.go` there has the rules between hosts.
 - The browser tests need `chrome-headless-shell` (`npx playwright install chromium-headless-shell`)
-  and fail without it. If the machine uses a web proxy, put `.example.test` into `NO_PROXY`.
+  and fail without it. A web proxy of the machine does not matter: they switch it off for Chrome.
 - `internal/contracts` needs libpact_ffi (see the README of qits-integrations-golib). The service
   makes no call and has no API, so it has no pacts, no golden masters and no OpenAPI document.
 - `deployment_test.go` holds the deployment to isolated, one port, and the memory figures above.

@@ -104,6 +104,7 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"no per-source connection cap":          func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "0") },
 		"a huge per-source connection cap":      func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "5000") },
 		"no per-source request cap":             func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", "-1") },
+		"an address with over a quarter":        func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", "17") },
 		"no per-source handshake cap":           func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE", "0") },
 		"a /48 holding over a quarter":          func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE", "17") },
 		"no per-source pending cap":             func() { t.Setenv("QITS_PUBLIC_MAX_PENDING_PER_SOURCE", "0") },

@@ -167,7 +167,8 @@ func OnlyHosts(hosts []string, port string, counts *stats.Stats, next http.Handl
 			host = claims.NormalHost(r.TLS.ServerName)
 		}
 		name, p, hasPort := strings.Cut(r.Host, ":")
-		if !slices.Contains(hosts, host) || name != host || hasPort && p != port {
+		at := slices.Index(hosts, host)
+		if at < 0 || name != host || hasPort && p != port {
 			counts.Misdirected()
 			SecurityHeaders(w.Header())
 			if r.ProtoMajor == 1 {
@@ -176,6 +177,8 @@ func OnlyHosts(hosts []string, port string, counts *stats.Stats, next http.Handl
 			http.Error(w, "421 the request names another host than its connection", http.StatusMisdirectedRequest)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(WithHost(r.Context(), host)))
+		// The table's own string: what is kept per host holds no copy of
+		// the client's.
+		next.ServeHTTP(w, r.WithContext(WithHost(r.Context(), hosts[at])))
 	})
 }

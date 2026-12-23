@@ -775,7 +775,8 @@ func TestAFloodDoesNotHideAChangedClaim(t *testing.T) {
 // The requests held after a start, waiting for a session, are capped at
 // MaxRequests: one more answers 503 at once.
 func TestHeldRequestsAreCapped(t *testing.T) {
-	e := start(t, options{maxRequests: 4, maxPerSession: 2, holdWindow: time.Minute, holdMax: 2 * time.Second})
+	e := start(t, options{maxRequests: 4, maxPerSession: 2, holdWindow: time.Minute, holdMax: 2 * time.Second,
+		sharedSources: true}) // the cap of all, not that of one address
 	var fast atomic.Int32
 	var wg sync.WaitGroup
 	for range 6 {

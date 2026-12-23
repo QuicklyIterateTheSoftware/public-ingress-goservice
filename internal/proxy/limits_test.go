@@ -32,7 +32,7 @@ func fill(s *slots, sess *routing.Session, ago time.Duration, waits bool) *place
 }
 
 func newSlots(total int) *slots {
-	return &slots{pool: fair.New(total, []string{"one", "two"}), perSess: map[*routing.Session]int{}, perPrincipal: map[string]int{}, perSource: map[string]int{}, perScope: map[string]int{},
+	return &slots{pool: fair.New(total, []string{"one", "two"}), perSess: map[*routing.Session]int{}, perPrincipal: map[string]int{}, perSource: addrCounts{}, waitingFrom: addrCounts{}, perScope: map[string]int{},
 		places: map[*place]bool{}}
 }
 
@@ -81,7 +81,7 @@ func TestAFullQueueStillEndsAStalledRequest(t *testing.T) {
 	s := &h.slots
 	*s = *newSlots(2)
 	s.pool = fair.New(2, []string{"one"})
-	s.evictedFor, s.lastEvicted = map[string]time.Time{}, map[string]time.Time{}
+	s.evictedFor, s.lastEvicted = map[addrKey]time.Time{}, map[string]time.Time{}
 	s.waiting = fair.New(2, []string{"one"})
 	a := &routing.Session{Host: "one", Principal: "application:a"}
 	b := &routing.Session{Host: "one", Principal: "application:b"}
@@ -320,10 +320,139 @@ func TestAHostCannotTakeAnothersPlaces(t *testing.T) {
 		t.Errorf("%d run, want 64 and no more", n)
 	}
 	held := 0
-	for h.hold("one") {
+	for h.hold("one", nil) {
 		held++
 	}
-	if held != 40 || !h.hold("two") {
+	if held != 40 || !h.hold("two", nil) {
 		t.Errorf("one host holds %d waiting requests, want 40, and another still some", held)
+	}
+}
+
+// The caps of one address on running requests, with the defaults.
+func TestTheCapsOfAnAddress(t *testing.T) {
+	for _, c := range []struct{ most, total, level, onHost, inAll int }{
+		{8, 64, 0, 8, 16}, {8, 64, 1, 16, 32}, {8, 64, 2, 16, 32}, // never over half of all
+		{16, 64, 0, 16, 32}, // the most config allows: half of it stays for other hosts
+		{2, 64, 2, 8, 16},
+		{8, 2, 0, 8, 8}, // the other caps act first
+	} {
+		if onHost, inAll := runningCaps(c.most, c.total)(c.level); onHost != c.onHost || inAll != c.inAll {
+			t.Errorf("%d of %d, level %d: %d on a host and %d in all, want %d and %d", c.most, c.total, c.level, onHost, inAll, c.onHost, c.inAll)
+		}
+	}
+}
+
+// One address on many hosts stays bounded: 16 running requests, of 64, for
+// an IPv4 address and 32 for an IPv6 /48; of those that wait and of those
+// held after a start, at most half. Another address is served. Every place
+// given back leaves no count behind.
+func TestOneAddressOnManyHostsStaysBounded(t *testing.T) {
+	table := &claims.Table{Version: 1}
+	var names []string
+	for i := range 6 {
+		names = append(names, fmt.Sprintf("h%d", i))
+		table.Hosts = append(table.Hosts, claims.Host{Host: names[i]})
+	}
+	v6 := func(h *Handler, i int) []string { return h.sources(fmt.Sprintf("[2001:db8:1:%x00::1]:1", i%8)) }
+	v4 := func(h *Handler, _ int) []string { return h.sources("192.0.2.1:1") }
+	for _, tc := range []struct {
+		name        string
+		from        func(*Handler, int) []string
+		first, want int
+	}{{"IPv4", v4, 8, 16}, {"an IPv6 /48", v6, 16, 32}} {
+		h := &Handler{Table: func() *claims.Table { return table }, Limits: Limits{QueueWait: 50 * time.Millisecond}}
+		var mu sync.Mutex
+		var places []*place
+		flood := func(host string, from func(*Handler, int) []string) int {
+			var wg sync.WaitGroup
+			var got atomic.Int64
+			for i := range 100 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					// Many applications, so no cap of one of them acts.
+					sess := &routing.Session{Host: host, Principal: fmt.Sprintf("application:%s-%d", host, i%16)}
+					if pl, ok := h.take(context.Background(), sess, from(h, i), func(error) {}); ok {
+						got.Add(1)
+						mu.Lock()
+						places = append(places, pl)
+						mu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+			return int(got.Load())
+		}
+		total := 0
+		for i, host := range names {
+			n := flood(host, tc.from)
+			if total += n; i == 0 && n != tc.first {
+				t.Errorf("%s holds %d on one host, want %d", tc.name, n, tc.first)
+			}
+			if i == 1 && n != tc.first {
+				t.Errorf("%s holds %d on a second host, want %d: the first took its allowance", tc.name, n, tc.first)
+			}
+		}
+		if total != tc.want {
+			t.Errorf("%s holds %d of 64 over %d hosts, want %d", tc.name, total, len(names), tc.want)
+		}
+		if n := flood(names[5], func(h *Handler, _ int) []string { return h.sources("198.51.100.9:1") }); n == 0 {
+			t.Errorf("another address beside %s got no place", tc.name)
+		}
+		for _, pl := range places {
+			h.give(pl)
+		}
+		if s := &h.slots; len(s.perSource) != 0 || len(s.waitingFrom) != 0 || s.waiting.Running() != 0 || s.pool.Running() != 0 {
+			t.Errorf("%s: left after the end: %v %v %d %d", tc.name, s.perSource, s.waitingFrom, s.waiting.Running(), s.pool.Running())
+		}
+
+		held := map[string]int{}
+		all := 0
+		for _, host := range names {
+			for i := range 100 {
+				if h.hold(host, tc.from(h, i)) {
+					held[host]++
+					all++
+				}
+			}
+		}
+		if held[names[0]] != 16 || held[names[1]] != 16 || all != 32 {
+			t.Errorf("%s holds %v waiting for a service, %d of 64, want 16 a host and 32", tc.name, held, all)
+		}
+		if !h.hold(names[5], []string{"198.51.100.9"}) {
+			t.Errorf("another address beside %s is not held", tc.name)
+		}
+	}
+}
+
+// The queue: one address fills at most a quarter of it on a host and half
+// over all hosts, and what gives up waiting is counted out.
+func TestOneAddressHoldsAPartOfTheQueue(t *testing.T) {
+	table := &claims.Table{Version: 1, Hosts: []claims.Host{{Host: "a"}, {Host: "b"}, {Host: "c"}}}
+	h := &Handler{Table: func() *claims.Table { return table }, Limits: Limits{QueueWait: time.Second}}
+	src := h.sources("192.0.2.1:1")
+	var wg sync.WaitGroup
+	for _, host := range []string{"a", "b", "c"} {
+		sess := &routing.Session{Host: host, Principal: "application:" + host}
+		for range 60 {
+			wg.Add(1)
+			go func() { defer wg.Done(); h.take(context.Background(), sess, src, func(error) {}) }()
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	s := &h.slots
+	s.mu.Lock()
+	for _, host := range []string{"a", "b", "c"} {
+		if n := s.waitingFrom[addrKey{"192.0.2.1", host}]; n > 16 {
+			t.Errorf("%d wait on %s, want at most 16", n, host)
+		}
+	}
+	if n := s.waitingFrom[addrKey{"192.0.2.1", ""}]; n != 32 || s.waiting.Running() != 32 {
+		t.Errorf("%d wait over all hosts (%d in the queue), want 32 of 64", n, s.waiting.Running())
+	}
+	s.mu.Unlock()
+	wg.Wait()
+	if len(s.waitingFrom) != 0 || s.waiting.Running() != 0 {
+		t.Errorf("left in the queue: %v", s.waitingFrom)
 	}
 }

@@ -59,6 +59,8 @@ type Handler struct {
 	MaxHeld int
 	heldMu  sync.Mutex
 	held    *fair.Pool
+	// heldFrom counts them per address, which may hold only a part.
+	heldFrom addrCounts
 	// RetryAfter is the Retry-After of a 503, in seconds.
 	RetryAfter string
 	Log        *slog.Logger
@@ -149,7 +151,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "405 method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !h.rates.allow(h.sources(r.RemoteAddr), time.Now()) {
+	sources := h.sources(r.RemoteAddr)
+	if !h.rates.allow(sources, host, time.Now()) {
 		h.tooFast(r.RemoteAddr)
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "429 too many requests", http.StatusTooManyRequests)
@@ -163,9 +166,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	prefix, sess, ok := h.Registry.Pick(host, p)
 	if !ok && h.Table().Covers(host, p) {
-		if time.Since(h.Started) < h.HoldWindow && h.hold(host) {
+		if time.Since(h.Started) < h.HoldWindow && h.hold(host, sources) {
 			prefix, sess, ok = h.wait(r.Context(), host, p)
-			h.unhold(host)
+			h.unhold(host, sources)
 		}
 		if !ok {
 			h.Stats.Unavailable()
@@ -193,7 +196,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var stream net.Conn
 	var pl *place
 	full := false
-	sources := h.sources(r.RemoteAddr)
 	// cancel ends the request if it is evicted for another (see take).
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
@@ -300,24 +302,27 @@ func (h *Handler) hosts() []string {
 	return h.Table().Names()
 }
 
-// hold takes a place among the requests held for host, or reports false.
-func (h *Handler) hold(host string) bool {
+// hold takes a place among the requests held for host, for the address of
+// sources, or reports false.
+func (h *Handler) hold(host string, sources []string) bool {
 	h.heldMu.Lock()
 	defer h.heldMu.Unlock()
 	if h.held == nil {
-		h.held = fair.New(orDefaultInt(h.MaxHeld, 64), h.hosts())
+		h.held, h.heldFrom = fair.New(orDefaultInt(h.MaxHeld, 64), h.hosts()), addrCounts{}
 	}
-	if !h.held.Room(host) {
+	if !h.held.Room(host) || !h.heldFrom.room(units(sources), host, waitingCaps(h.held.Total())) {
 		return false
 	}
 	h.held.Take(host, 1)
+	h.heldFrom.add(units(sources), host, 1)
 	return true
 }
 
-func (h *Handler) unhold(host string) {
+func (h *Handler) unhold(host string, sources []string) {
 	h.heldMu.Lock()
 	defer h.heldMu.Unlock()
 	h.held.Give(host)
+	h.heldFrom.add(units(sources), host, -1)
 }
 
 // authority is host as a client names it in a URL: with the public port,
