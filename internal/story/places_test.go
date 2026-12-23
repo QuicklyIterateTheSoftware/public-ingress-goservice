@@ -13,7 +13,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 
-	"qits.wohlben.eu/qits-public-service/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 )
 
 type builderWriter struct{ b *strings.Builder }

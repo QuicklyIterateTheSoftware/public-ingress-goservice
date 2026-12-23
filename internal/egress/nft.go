@@ -1,4 +1,4 @@
-// Package egress makes qits-public unable to open a connection of its own
+// Package egress makes public-ingress unable to open a connection of its own
 // (qits-3523, finding 1). At start, as root and with CAP_NET_ADMIN, the
 // process installs nftables rules in its own network namespace that drop
 // every new outbound connection, checks that they block, then gives up
@@ -7,7 +7,7 @@
 // with full control of the process, cannot remove the rules: changing
 // nftables needs CAP_NET_ADMIN, which the process can never get back.
 //
-// The rules (table inet qits_public, chain output, hook output, policy
+// The rules (table inet public_ingress, chain output, hook output, policy
 // drop) accept only:
 //   - packets of connections that already exist (ct state established,
 //     related): the replies to inbound connections, which is how the
@@ -33,7 +33,7 @@ import (
 
 // Table and Chain name what is installed.
 const (
-	Table = "qits_public"
+	Table = "public_ingress"
 	Chain = "output"
 )
 

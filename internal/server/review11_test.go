@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 )
 
 func expandLabel(secret []byte, label string, ctx []byte, n int) []byte {
@@ -92,7 +92,7 @@ func hsMsg(typ byte, body []byte) []byte {
 }
 
 // trickRegister dials addr from local, sends a TLS 1.3 ClientHello with
-// ALPN qits-public/1, the certificate certDER (no private key needed), and
+// ALPN public-ingress/1, the certificate certDER (no private key needed), and
 // then, in the same write, one record holding only the 4-byte header of a
 // CertificateVerify, padded to pad bytes. It returns when the server closes
 // the connection, and how long after the certificate was sent that was.
@@ -114,7 +114,7 @@ func trickRegister(addr, local string, certDER []byte, pad int) (time.Duration, 
 		ext = binary.BigEndian.AppendUint16(ext, uint16(len(data)))
 		ext = append(ext, data...)
 	}
-	name := "public.qits.example.test"
+	name := "qits.public.example.test"
 	sni := binary.BigEndian.AppendUint16(nil, uint16(len(name)+3))
 	sni = append(sni, 0)
 	sni = binary.BigEndian.AppendUint16(sni, uint16(len(name)))
@@ -126,7 +126,7 @@ func trickRegister(addr, local string, certDER []byte, pad int) (time.Duration, 
 	ks := binary.BigEndian.AppendUint16(nil, uint16(4+len(pub)))
 	ks = append(ks, 0, 0x1d, 0, byte(len(pub)))
 	addExt(51, append(ks, pub...))
-	alpn := "qits-public/1"
+	alpn := "public-ingress/1"
 	addExt(16, append([]byte{0, byte(len(alpn) + 1), byte(len(alpn))}, alpn...))
 	body := []byte{3, 3}
 	rnd := make([]byte, 32)
@@ -263,8 +263,8 @@ func TestReview11TrickBlocksAnotherAddress(t *testing.T) {
 						return
 					}
 					defer raw.Close()
-					c := tls.Client(&cutConn{Conn: raw}, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
-						NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+					c := tls.Client(&cutConn{Conn: raw}, &tls.Config{InsecureSkipVerify: true, ServerName: "qits.public.example.test",
+						NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{e.good}})
 					_ = c.SetDeadline(time.Now().Add(3 * time.Second))
 					_ = c.Handshake()
 					_, _ = raw.Read(make([]byte, 1))
@@ -337,8 +337,8 @@ func TestReview11TrickFloodDefaults(t *testing.T) {
 							time.Sleep(20 * time.Millisecond)
 							continue
 						}
-						c := tls.Client(&cutConn{Conn: raw}, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
-							NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+						c := tls.Client(&cutConn{Conn: raw}, &tls.Config{InsecureSkipVerify: true, ServerName: "qits.public.example.test",
+							NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{e.good}})
 						_ = c.SetDeadline(time.Now().Add(3 * time.Second))
 						_ = c.Handshake()
 						_, _ = raw.Read(make([]byte, 1))

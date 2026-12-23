@@ -48,7 +48,7 @@ func TestAChildOfTheContainersInitIsInAContainer(t *testing.T) {
 			t.Errorf("under %s: %v", init, err)
 		}
 	}
-	proc, sysNet := fakeHost(t, "pid:[4026533010]", "qits-public", container)
+	proc, sysNet := fakeHost(t, "pid:[4026533010]", "public-ingress", container)
 	if err := inContainer(proc, sysNet, 1, 0); err != nil {
 		t.Errorf("as the first process: %v", err)
 	}

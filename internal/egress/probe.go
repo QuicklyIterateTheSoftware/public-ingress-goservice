@@ -176,7 +176,7 @@ func (w *Watch) Once(ctx context.Context) error {
 	w.last, w.done = err, true
 	w.mu.Unlock()
 	if err != nil {
-		w.Log.Error("qits-public can open outbound connections; the egress lock does not hold", "event", "egress-open", "error", err.Error())
+		w.Log.Error("public-ingress can open outbound connections; the egress lock does not hold", "event", "egress-open", "error", err.Error())
 	}
 	return err
 }

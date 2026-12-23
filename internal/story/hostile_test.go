@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/register"
-	"qits.wohlben.eu/qits-public-service/internal/testclient"
+	"qits.wohlben.eu/public-ingress-goservice/internal/register"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
 )
 
 // rawSession dials as a registered application and returns the TLS
@@ -113,7 +113,7 @@ func TestAFewPingsKeepTheSession(t *testing.T) {
 	}
 }
 
-// Only qits-public opens streams. The first stream a service opens after
+// Only public-ingress opens streams. The first stream a service opens after
 // its control stream ends the whole session, before yamux buffers its data.
 func TestAStreamTheServiceOpensEndsTheSession(t *testing.T) {
 	lines := &logLines{}
@@ -157,7 +157,7 @@ func TestRepeatedClaimsOfTwoTasksDoNotRace(t *testing.T) {
 }
 
 // halfCloser is a raw claiming service: it claims prefix, answers every
-// stream qits-public opens with an empty 200, and never closes its side of
+// stream public-ingress opens with an empty 200, and never closes its side of
 // a stream.
 func (e *env) halfCloser(t *testing.T, name, prefix string) {
 	t.Helper()

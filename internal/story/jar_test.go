@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"qits.wohlben.eu/qits-public-service/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 )
 
 // Eighth review, finding 1: one claimant filled the browser's cookie jar for
@@ -30,7 +30,7 @@ func TestAClaimantCannotEvictOtherCookies(t *testing.T) {
 	}
 	e := start(t, options{claims: table.Claims})
 	_, port, _ := net.SplitHostPort(e.addr)
-	pub := "https://public.qits.example.test:" + port
+	pub := "https://qits.public.example.test:" + port
 
 	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/login" {

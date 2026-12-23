@@ -17,18 +17,18 @@ import (
 	"testing"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 	"qits.wohlben.eu/qits-integrations-golib/health"
-	"qits.wohlben.eu/qits-public-service/internal/certsource"
-	"qits.wohlben.eu/qits-public-service/internal/server"
-	"qits.wohlben.eu/qits-public-service/internal/stats"
-	"qits.wohlben.eu/qits-public-service/internal/testpki"
 )
 
 // Every path of the public listener answers 404 over TLS with the wildcard
 // certificate from the files, and may not be framed.
 func TestThePublicListenerAnswers404WithTheFileCertificate(t *testing.T) {
 	ca := testpki.NewCA(t, "test")
-	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), ca.Server(t, "*.qits.example.test"))
+	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), ca.Server(t, "*.public.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
 	if _, err := certs.Load(); err != nil {
 		t.Fatal(err)
@@ -36,7 +36,7 @@ func TestThePublicListenerAnswers404WithTheFileCertificate(t *testing.T) {
 	ln := front(t, certs, ca, nil)
 
 	client := &http.Client{Transport: &http.Transport{
-		TLSClientConfig:   &tls.Config{RootCAs: ca.Pool(), ServerName: "public.qits.example.test"},
+		TLSClientConfig:   &tls.Config{RootCAs: ca.Pool(), ServerName: "qits.public.example.test"},
 		ForceAttemptHTTP2: true,
 	}}
 	for _, path := range []string{"/", "/anything/at/all", "/q/health/ready"} {
@@ -51,7 +51,7 @@ func TestThePublicListenerAnswers404WithTheFileCertificate(t *testing.T) {
 		if got := res.Header.Get("Content-Security-Policy"); got != server.HostPolicy {
 			t.Errorf("%s: Content-Security-Policy %q", path, got)
 		}
-		if res.TLS.PeerCertificates[0].DNSNames[0] != "*.qits.example.test" {
+		if res.TLS.PeerCertificates[0].DNSNames[0] != "*.public.example.test" {
 			t.Errorf("%s served another certificate", path)
 		}
 	}
@@ -103,7 +103,7 @@ func front(t *testing.T, certs certsource.CertSource, anchors *testpki.CA, regis
 	if register == nil {
 		register = func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) }
 	}
-	f := &server.Front{PublicHost: "public.qits.example.test", Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "qits-public/1", Register: register,
+	f := &server.Front{PublicHost: "qits.public.example.test", Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1", Register: register,
 		MaxClientValidity: 24*time.Hour + 10*time.Minute}
 	srv := server.Public("", server.NotFound(), certs)
 	go f.Serve(ln, srv)
@@ -112,12 +112,12 @@ func front(t *testing.T, certs certsource.CertSource, anchors *testpki.CA, regis
 }
 
 // One port, two kinds of client: the public is never asked for a client
-// certificate; a client offering qits-public/1 must show one that chains to
+// certificate; a client offering public-ingress/1 must show one that chains to
 // the anchors, and only then reaches the registration.
 func TestThePublicPortTakesTheRegistrationByALPN(t *testing.T) {
 	public := testpki.NewCA(t, "public")
 	anchors := testpki.NewCA(t, "anchors")
-	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), public.Server(t, "*.qits.example.test"))
+	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), public.Server(t, "*.public.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
 	if _, err := certs.Load(); err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func TestThePublicPortTakesTheRegistrationByALPN(t *testing.T) {
 	dial := func(protos []string, cert *tls.Certificate) (string, bool, error) {
 		var asked atomic.Bool
 		c, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
-			RootCAs: public.Pool(), ServerName: "public.qits.example.test", NextProtos: protos,
+			RootCAs: public.Pool(), ServerName: "qits.public.example.test", NextProtos: protos,
 			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 				asked.Store(true)
 				if cert == nil {
@@ -145,7 +145,7 @@ func TestThePublicPortTakesTheRegistrationByALPN(t *testing.T) {
 	}
 
 	// The public: h2, no certificate asked.
-	c, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{RootCAs: public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"h2", "http/1.1"},
+	c, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{RootCAs: public.Pool(), ServerName: "qits.public.example.test", NextProtos: []string{"h2", "http/1.1"},
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			t.Error("a public client was asked for a certificate")
 			return &tls.Certificate{}, nil
@@ -159,7 +159,7 @@ func TestThePublicPortTakesTheRegistrationByALPN(t *testing.T) {
 	c.Close()
 
 	app := anchors.Application(t, "dev", "qits-onboarding-service")
-	if got, asked, err := dial([]string{"qits-public/1"}, &app); err != nil || !asked || got != "qits-public/1 registered\n" {
+	if got, asked, err := dial([]string{"public-ingress/1"}, &app); err != nil || !asked || got != "public-ingress/1 registered\n" {
 		t.Errorf("a workload certificate: %q asked %v %v", got, asked, err)
 	}
 	stranger := public.Application(t, "dev", "qits-onboarding-service")
@@ -169,7 +169,7 @@ func TestThePublicPortTakesTheRegistrationByALPN(t *testing.T) {
 		EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
 	for name, cert := range map[string]*tls.Certificate{"none": nil, "another CA": &stranger, "expired": &expired, "no clientAuth": &serverOnly} {
 		// TLS 1.3 reports a refused client certificate on the first read.
-		if got, _, err := dial([]string{"qits-public/1"}, cert); err == nil {
+		if got, _, err := dial([]string{"public-ingress/1"}, cert); err == nil {
 			t.Errorf("%s: reached the registration: %q", name, got)
 		}
 	}
@@ -180,7 +180,7 @@ func TestThePublicPortTakesTheRegistrationByALPN(t *testing.T) {
 func registers(t *testing.T, addr string, public *testpki.CA, cert tls.Certificate) bool {
 	t.Helper()
 	c, err := tls.Dial("tcp", addr, &tls.Config{
-		RootCAs: public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"qits-public/1"},
+		RootCAs: public.Pool(), ServerName: "qits.public.example.test", NextProtos: []string{"public-ingress/1"},
 		Certificates: []tls.Certificate{cert},
 	})
 	if err != nil {
@@ -194,7 +194,7 @@ func registers(t *testing.T, addr string, public *testpki.CA, cert tls.Certifica
 
 func loaded(t *testing.T, public *testpki.CA) certsource.CertSource {
 	t.Helper()
-	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), public.Server(t, "*.qits.example.test"))
+	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), public.Server(t, "*.public.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
 	if _, err := certs.Load(); err != nil {
 		t.Fatal(err)
@@ -237,7 +237,7 @@ func registersFrom(t *testing.T, from, addr string, public *testpki.CA, cert tls
 	t.Helper()
 	d := &net.Dialer{Timeout: 5 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
 	c, err := tls.DialWithDialer(d, "tcp", addr, &tls.Config{
-		RootCAs: public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"qits-public/1"},
+		RootCAs: public.Pool(), ServerName: "qits.public.example.test", NextProtos: []string{"public-ingress/1"},
 		Certificates: []tls.Certificate{cert},
 	})
 	if err != nil {
@@ -290,7 +290,7 @@ func startLimited(t *testing.T, maxRegistering int, tune ...func(*server.Front))
 		good: anchors.Application(t, "dev", "qits-onboarding-service"),
 		bad:  public.Application(t, "dev", "qits-onboarding-service"),
 		user: anchors.Issue(t, testpki.Spec{URIs: []string{"urn:qits:principal:user:alice"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})}
-	e.front = &server.Front{PublicHost: "public.qits.example.test", Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "qits-public/1",
+	e.front = &server.Front{PublicHost: "qits.public.example.test", Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1",
 		Register:          func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) },
 		MaxClientValidity: 24*time.Hour + 10*time.Minute,
 		LogLimiter:        &server.Limiter{Burst: 3, Refill: time.Hour},
@@ -375,7 +375,7 @@ func stall(t *testing.T, e *limitedEnv, n int) {
 		go func() {
 			defer wg.Done()
 			c, err := tls.Dial("tcp", e.addr, &tls.Config{
-				RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"qits-public/1"},
+				RootCAs: e.public.Pool(), ServerName: "qits.public.example.test", NextProtos: []string{"public-ingress/1"},
 				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 					<-never
 					return nil, errors.New("stalled")
@@ -539,7 +539,7 @@ func publicConn(t *testing.T, e *limitedEnv) (net.Conn, bool) {
 func publicConnFrom(t *testing.T, e *limitedEnv, from string) (net.Conn, bool) {
 	t.Helper()
 	d := &net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
-	c, err := tls.DialWithDialer(d, "tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+	c, err := tls.DialWithDialer(d, "tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test", NextProtos: []string{"http/1.1"}})
 	if err != nil {
 		return nil, false
 	}
@@ -561,7 +561,7 @@ func publicConnFrom(t *testing.T, e *limitedEnv, from string) (net.Conn, bool) {
 // ends. (Half a request is not busy: it is evictable, as a slow client.)
 func busyConn(t *testing.T, e *limitedEnv) net.Conn {
 	t.Helper()
-	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test", NextProtos: []string{"http/1.1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -742,7 +742,7 @@ func TestThePublicServerHasLimits(t *testing.T) {
 // evicted; an idle one is.
 func TestABusyHTTP2ConnectionIsNotEvicted(t *testing.T) {
 	e := startLimited(t, 0, func(f *server.Front) { f.MaxConns = 1 })
-	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test"}, ForceAttemptHTTP2: true}
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test"}, ForceAttemptHTTP2: true}
 	defer tr.CloseIdleConnections()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -771,7 +771,7 @@ func TestABusyHTTP2ConnectionIsNotEvicted(t *testing.T) {
 // its place by keeping a request open.
 func TestAConnectionThatForwardsNothingIsEvictable(t *testing.T) {
 	e := startLimited(t, 0, func(f *server.Front) { f.MaxConns = 1 })
-	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test", NextProtos: []string{"http/1.1"}})
 	if err != nil {
 		t.Fatal(err)
 	}

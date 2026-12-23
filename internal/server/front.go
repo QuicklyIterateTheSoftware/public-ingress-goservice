@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/certsource"
-	"qits.wohlben.eu/qits-public-service/internal/register"
-	"qits.wohlben.eu/qits-public-service/internal/stats"
+	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/register"
+	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 )
 
 // Front is the one public listener (:8443, published as 443). A client that
@@ -40,7 +40,7 @@ type Front struct {
 	Certs certsource.CertSource
 	// Anchors are the platform's trust anchors, and only those.
 	Anchors *x509.CertPool
-	// RegisterALPN is the registration protocol, qits-public/1.
+	// RegisterALPN is the registration protocol, public-ingress/1.
 	RegisterALPN string
 	// Register takes a registration connection, its handshake done, and
 	// returns when the session ends.

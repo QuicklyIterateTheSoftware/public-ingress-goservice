@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/routing"
-	"qits.wohlben.eu/qits-public-service/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 )
 
 // Every claimant shares one origin, and a browser parses a header more
@@ -62,7 +62,7 @@ var answerHeaders = map[string]func(v string, a *answer) string{
 	"Cross-Origin-Embedder-Policy": oneOf("require-corp", "credentialless", "unsafe-none"),
 }
 
-// quietlyDropped are dropped without a count or a warning: qits-public
+// quietlyDropped are dropped without a count or a warning: public-ingress
 // writes its own (Date, Strict-Transport-Security), or they say nothing a
 // client needs (Server).
 var quietlyDropped = map[string]bool{"Date": true, "Server": true, "Strict-Transport-Security": true}
@@ -79,7 +79,7 @@ type answer struct {
 // answerWriter sits between the reverse proxy and the client. It swallows
 // every 1xx answer (a service's 103 would carry headers past the builders),
 // and at the final status it replaces the headers by what the builders
-// write, then sets qits-public's own security headers last, so nothing a
+// write, then sets public-ingress's own security headers last, so nothing a
 // service sent can clear or replace them. Headers set after the status (the
 // proxy's trailers) go to a map that is never sent.
 type answerWriter struct {
@@ -107,7 +107,7 @@ func (w *answerWriter) WriteHeader(code int) {
 	}
 	w.wrote = true
 	hd := w.ResponseWriter.Header()
-	// The handler set qits-public's own policy before forwarding; it is
+	// The handler set public-ingress's own policy before forwarding; it is
 	// no service's and is added again last.
 	hd["Content-Security-Policy"] = slices.DeleteFunc(hd["Content-Security-Policy"], func(v string) bool { return v == server.HostPolicy })
 	built := w.h.answerHeaders(hd, &w.a, w.sess)
@@ -167,7 +167,7 @@ func (h *Handler) answerHeaders(in http.Header, a *answer, sess *routing.Session
 		}
 	}
 	if dropped != "" && sess.FirstWarning(routing.WarnHeader) {
-		h.log().Warn("dropped a response header outside the allowlist or with a value qits-public does not write; later ones of this session are counted in its session-end line",
+		h.log().Warn("dropped a response header outside the allowlist or with a value public-ingress does not write; later ones of this session are counted in its session-end line",
 			"session", sess.ID, "serial", sess.Serial, "prefix", a.prefix, "header", cut(dropped, 64))
 	}
 	if cookies := h.cookies(in.Values("Set-Cookie"), a, sess); len(cookies) > 0 {
@@ -477,7 +477,7 @@ var cspDirective = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 // csp writes the service's policy again, directive by directive, without
 // report-uri and report-to (no report leaves for an address the service
-// chose) and without sandbox. A browser enforces every policy, so qits-public's own policy,
+// chose) and without sandbox. A browser enforces every policy, so public-ingress's own policy,
 // added after it, still holds.
 func csp(v string, _ *answer) string {
 	var policies []string
@@ -492,7 +492,7 @@ func csp(v string, _ *answer) string {
 			if !cspDirective.MatchString(name) {
 				return ""
 			}
-			// sandbox: qits-public's own (server.HostPolicy) is the one
+			// sandbox: public-ingress's own (server.HostPolicy) is the one
 			// that acts; a service's could only add flags to read.
 			if name == "report-uri" || name == "report-to" || name == "sandbox" {
 				continue

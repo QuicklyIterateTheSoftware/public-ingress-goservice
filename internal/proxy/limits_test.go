@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
 // fill adds a place of sess, started ago, to s; waits marks it waiting on

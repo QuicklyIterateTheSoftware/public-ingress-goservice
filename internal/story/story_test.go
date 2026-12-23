@@ -1,7 +1,7 @@
-// Package story_test runs qits-public end to end in one process: the claim
+// Package story_test runs public-ingress end to end in one process: the claim
 // table and the anchors as the deployer hands them over, the one public
 // listener that takes both the public and the claiming services (ALPN
-// qits-public/1 with a workload certificate), and small claiming services
+// public-ingress/1 with a workload certificate), and small claiming services
 // (testclient). Two CAs stand apart as they do live: the public certificate's
 // issuer, which the clients trust, and the platform's anchors, which issue
 // the workload certificates.
@@ -24,20 +24,20 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/certsource"
-	"qits.wohlben.eu/qits-public-service/internal/claims"
-	"qits.wohlben.eu/qits-public-service/internal/config"
-	"qits.wohlben.eu/qits-public-service/internal/proxy"
-	"qits.wohlben.eu/qits-public-service/internal/register"
-	"qits.wohlben.eu/qits-public-service/internal/routing"
-	"qits.wohlben.eu/qits-public-service/internal/server"
-	"qits.wohlben.eu/qits-public-service/internal/testclient"
-	"qits.wohlben.eu/qits-public-service/internal/testpki"
+	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/config"
+	"qits.wohlben.eu/public-ingress-goservice/internal/proxy"
+	"qits.wohlben.eu/public-ingress-goservice/internal/register"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
 const (
 	envName    = "dev"
-	publicHost = "public.qits.example.test"
+	publicHost = "qits.public.example.test"
 	onboarding = "application:qits-onboarding-service"
 	githost    = "application:qits-githost-goservice"
 )
@@ -103,7 +103,7 @@ func start(t *testing.T, o options) *env {
 		MaxStreams: 2 * o.maxRequests, MaxStreamsPerSession: 2 * o.maxPerSession, StreamCloseTimeout: o.streamCloseTimeout,
 		MaxStreamsPerPrincipal: 2 * o.maxRequestsPerPrincipal}
 
-	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.qits.example.test"))
+	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.public.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
 	if _, err := certs.Load(); err != nil {
 		t.Fatal(err)
@@ -456,7 +456,7 @@ func TestAClaimByAnotherIdentityIsRefused(t *testing.T) {
 // against the anchors handed over at deploy: a certificate of another CA (the
 // public certificate's own issuer included), an expired one, one without
 // clientAuth and none at all get no session; a client that does not offer
-// qits-public/1 is the public and gets no registration.
+// public-ingress/1 is the public and gets no registration.
 func TestTheRegistrationRefusesAWrongCredential(t *testing.T) {
 	e := start(t, options{})
 	other := testpki.NewCA(t, "another CA")
@@ -598,7 +598,7 @@ func TestHandOverBetweenTwoTasksFailsNoRequest(t *testing.T) {
 	}
 }
 
-// A new qits-public task holds a request for a granted prefix until a session
+// A new public-ingress task holds a request for a granted prefix until a session
 // claims it; after the window it answers 503 with Retry-After.
 func TestANewTaskHoldsRequestsForGrantedPrefixes(t *testing.T) {
 	e := start(t, options{holdWindow: time.Minute, holdMax: 3 * time.Second})
@@ -769,7 +769,7 @@ func TestHeadersThatActOnTheWholeOriginAreDropped(t *testing.T) {
 		t.Errorf("a wildcard origin (no credentials) was dropped: %q", v)
 	}
 	if v := res.Header.Values("Strict-Transport-Security"); len(v) != 1 || v[0] != server.HSTS {
-		t.Errorf("Strict-Transport-Security %q, want qits-public's alone", v)
+		t.Errorf("Strict-Transport-Security %q, want public-ingress's alone", v)
 	}
 	res, _ = e.get(t, "/nobody", nil)
 	if v := res.Header.Get("Strict-Transport-Security"); v != server.HSTS {
@@ -835,7 +835,7 @@ func TestAServiceCannotClaimAPathItDidNotDeclare(t *testing.T) {
 	}
 }
 
-// A qits-public redeploy: the stopping task says goaway to every session and
+// A public-ingress redeploy: the stopping task says goaway to every session and
 // refuses new claims as draining; the service claims on the task that
 // replaces it; the request running on the stopping task finishes there.
 func TestAStoppingTaskSaysGoawayAndTheClaimMovesOn(t *testing.T) {

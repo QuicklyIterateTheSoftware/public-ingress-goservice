@@ -1,4 +1,4 @@
-# qits-public: one static Go binary on UBI minimal.
+# public-ingress: one static Go binary on UBI minimal.
 #
 # Build from the repository root:
 #
@@ -40,7 +40,7 @@ RUN --mount=type=secret,id=qits-client-id \
     rm -f /tmp/qits-netrc; \
     exit "$status"
 COPY . .
-RUN GOPROXY=off go build -trimpath -ldflags '-s -w' -o /out/qits-public .
+RUN GOPROXY=off go build -trimpath -ldflags '-s -w' -o /out/public-ingress .
 
 # --- runtime ------------------------------------------------------------------------------------
 FROM registry.qits.${QITS_DOMAIN}/redhat/ubi9/ubi-minimal:9.6
@@ -48,7 +48,7 @@ WORKDIR /work
 
 # curl-minimal is already in the image, for the deployer's health check.
 # Owned by root and not writable by the service's user 1001 or group 0.
-COPY --from=build --chown=0:0 --chmod=0755 /out/qits-public /work/qits-public
+COPY --from=build --chown=0:0 --chmod=0755 /out/public-ingress /work/public-ingress
 
 # 8443: public TLS and the registration of claiming services (the only published port).
 # 8080: health, for the container's own health check.
@@ -60,7 +60,7 @@ EXPOSE 8080 8443
 # capability, sets no_new_privs and executes itself again, now with nothing. It refuses to start if
 # any step fails, and refuses to run as root. Every other process in the container (the health
 # check's curl, any exec) runs as 1001 with no capability. See the README, "No connection out".
-RUN setcap cap_net_admin+ep /work/qits-public
+RUN setcap cap_net_admin+ep /work/public-ingress
 # GROUP 0: the deployer mounts the certificate files as root:root, mode 0440, and the service reads
 # them again as they rotate. Group 0 grants no capability, and nothing in the image is writable by
 # group 0 alone. The service refuses to run as the root USER.
@@ -69,4 +69,4 @@ USER 1001:0
 # CLIENT ADDRESSES: the deployment publishes in host mode only (`publish_mode: host` in
 # .config/qits/deployments.yml), so every client shows its own address and the per-address caps
 # and rates act. deployment_test.go keeps it so.
-ENTRYPOINT ["/work/qits-public"]
+ENTRYPOINT ["/work/public-ingress"]

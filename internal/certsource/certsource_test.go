@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/certsource"
-	"qits.wohlben.eu/qits-public-service/internal/testpki"
+	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
 func TestNoCertificateBeforeTheFirstLoad(t *testing.T) {

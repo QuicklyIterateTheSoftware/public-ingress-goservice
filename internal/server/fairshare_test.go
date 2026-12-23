@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 )
 
 // floodFrom is flood from a chosen local address. From the tenth review.
@@ -62,7 +62,7 @@ func TestARegistrationFloodFromManyAddressesSparesOthers(t *testing.T) {
 			e := startLimited(t, 0, func(f *server.Front) {
 				f.HandshakeTimeout, f.MaxHandshakesPerSource, f.MaxPendingPerSource = 10*time.Second, 16, 64
 			})
-			hello := helloOf("qits-public/1")
+			hello := helloOf("public-ingress/1")
 			done := make(chan struct{})
 			var sent atomic.Int64
 			var wg sync.WaitGroup
@@ -157,7 +157,7 @@ func TestARegistrationFloodOfOnePerAddress(t *testing.T) {
 			e := startLimited(t, 0, func(f *server.Front) {
 				f.HandshakeTimeout, f.MaxHandshakesPerSource, f.MaxPendingPerSource = 10*time.Second, 16, 64
 			})
-			hello := helloOf("qits-public/1")
+			hello := helloOf("public-ingress/1")
 			done := make(chan struct{})
 			var sent atomic.Int64
 			var wg sync.WaitGroup

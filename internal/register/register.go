@@ -1,13 +1,13 @@
 // Package register serves the claiming services (contract C3). A service
-// reaches qits-public at its public name through the internet, on the public
-// port, with ALPN qits-public/1 and its workload certificate (qits-3523); the
+// reaches public-ingress at its public name through the internet, on the public
+// port, with ALPN public-ingress/1 and its workload certificate (qits-3523); the
 // front listener (package server) checks the certificate against the
 // platform's anchors and hands the connection here. Then yamux, with the
 // service as the yamux client. The first stream the service opens is the
-// control stream (JSON lines); every stream qits-public opens is one public
+// control stream (JSON lines); every stream public-ingress opens is one public
 // request.
 //
-// qits-public opens no connection to a service: requests go down sessions the
+// public-ingress opens no connection to a service: requests go down sessions the
 // services opened.
 package register
 
@@ -29,13 +29,13 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
-	"qits.wohlben.eu/qits-public-service/internal/bounded"
-	"qits.wohlben.eu/qits-public-service/internal/claims"
-	"qits.wohlben.eu/qits-public-service/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/bounded"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
 // ALPN is the registration protocol's name.
-const ALPN = "qits-public/1"
+const ALPN = "public-ingress/1"
 
 // principalScheme starts the principal URI SAN of a workload certificate:
 // urn:qits:principal:<kind>:<name>.
@@ -62,7 +62,7 @@ type Server struct {
 	// The Registry checks claims against it; here it only names the reason
 	// of a refusal.
 	Table *claims.Table
-	// TaskID names this qits-public task in `claimed`.
+	// TaskID names this public-ingress task in `claimed`.
 	TaskID string
 	Log    *slog.Logger
 	// HandshakeTimeout bounds the wait for the control stream (default 10 s).
@@ -77,7 +77,7 @@ type Server struct {
 	// default, never no limit.
 	MaxSessions             int
 	MaxSessionsPerPrincipal int
-	// MaxStreams caps the streams qits-public holds open in all sessions
+	// MaxStreams caps the streams public-ingress holds open in all sessions
 	// together (default 128), MaxStreamsPerSession those of one session
 	// (default 32); the control streams do not count. A stream the request
 	// is done with but the service has not closed still counts, until
@@ -333,7 +333,7 @@ const (
 // The life of a session against its certificate's (from NotBefore to
 // NotAfter, at most 24 h):
 //
-//   - at 5/6 of it qits-public says goaway on the session: the client
+//   - at 5/6 of it public-ingress says goaway on the session: the client
 //     dials a new session with its renewed certificate (the Go and Java
 //     libraries renew at 2/3, the Java one with up to 10 % jitter, so by
 //     5/6 both hold a new one) and keeps serving on the old one;
@@ -473,7 +473,7 @@ func (s *Server) timeout() time.Duration {
 }
 
 // ServeConn serves one registration connection, its TLS handshake done with
-// ALPN qits-public/1 and a client certificate verified against the anchors.
+// ALPN public-ingress/1 and a client certificate verified against the anchors.
 // It returns when the session ends.
 func (s *Server) ServeConn(tc *tls.Conn) {
 	state := tc.ConnectionState()
@@ -537,7 +537,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		s.guarded(g, "", principal, serial)
 		return
 	}
-	// Only qits-public opens streams. The guard ends the session on the
+	// Only public-ingress opens streams. The guard ends the session on the
 	// first stream the service opens; this is the second line.
 	go func() {
 		if _, err := ys.AcceptStream(); err == nil {
@@ -882,10 +882,10 @@ func unique(in []string) []string {
 // of a stream stays at yamux's smallest, 256 KiB (it refuses less): that is
 // the most one forwarded response can hold here, and the proxy caps the
 // forwarded requests (proxy.Handler.MaxStreams). The accept backlog stays
-// at its default: yamux also uses it to bound the streams qits-public opens
+// at its default: yamux also uses it to bound the streams public-ingress opens
 // that the service has not yet acknowledged, which must not be fewer than
 // the requests a session may carry. Streams open in seconds, and a stream
-// qits-public closed whose service keeps sending is reset after 30 s, not 5
+// public-ingress closed whose service keeps sending is reset after 30 s, not 5
 // minutes.
 func (s *Server) yamuxConfig() *yamux.Config {
 	c := yamux.DefaultConfig()

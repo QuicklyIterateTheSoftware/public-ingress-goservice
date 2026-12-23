@@ -26,14 +26,14 @@ const (
 
 // errEnded is the read error that makes yamux end a session the guard
 // refused.
-var errEnded = errors.New("qits-public: session ended by the frame guard")
+var errEnded = errors.New("public-ingress: session ended by the frame guard")
 
 // guard reads the service's yamux frames before yamux does and ends the
 // session when the service:
 //   - sends pings faster than the limit (PingFlood): yamux v0.1.2 starts one
 //     goroutine for each ping it answers, so a flood would hold thousands;
 //   - opens a stream after its control stream (StreamOpened): only
-//     qits-public opens streams, and yamux would buffer the data of such a
+//     public-ingress opens streams, and yamux would buffer the data of such a
 //     stream until it closes.
 //
 // The check runs on the bytes as they arrive, so yamux never sees the frame

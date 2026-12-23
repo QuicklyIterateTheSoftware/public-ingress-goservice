@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"qits.wohlben.eu/qits-public-service/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
 func TestParseReadsTheHandedOverTable(t *testing.T) {
@@ -190,7 +190,7 @@ func TestParseTheDeployersExactBytes(t *testing.T) {
 		t.Errorf("cookies of /onboarding/api/redeem: %v", c)
 	}
 	// One name more, for the application or in all, is what the deployer
-	// refuses; qits-public refuses it too.
+	// refuses; public-ingress refuses it too.
 	if _, err := Parse(strings.Replace(trimmed, `"x"]`, `"x","y"]`, 1)); err == nil {
 		t.Error("5 names for one application accepted")
 	}
@@ -200,7 +200,7 @@ func TestParseTheDeployersExactBytes(t *testing.T) {
 }
 
 // The deployer's public.yml reader reserves exactly these prefixes
-// (PublicDeclarationParser.RESERVED); qits-public reserves the same.
+// (PublicDeclarationParser.RESERVED); public-ingress reserves the same.
 func TestTheDeployersReservedPrefixesAreOurs(t *testing.T) {
 	deployer := []string{"/", "/q", "/.well-known", "/auth", "/idp", "/authorize", "/token", "/oauth", "/oauth2", "/oidc"}
 	ours := append([]string{"/"}, routing.ReservedPrefixes()...)

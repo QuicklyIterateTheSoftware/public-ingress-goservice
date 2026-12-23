@@ -14,13 +14,13 @@ import (
 	"sync"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/certsource"
-	"qits.wohlben.eu/qits-public-service/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
 // Claim cookies. Every claimant shares the public host, and every other
 // host of the domain can plant a cookie of any name for it (Domain=<the
-// parent>). So qits-public never forwards a cookie because of its name:
+// parent>). So public-ingress never forwards a cookie because of its name:
 //
 //   - It sets one browser cookie itself, BrowserCookie, a random 128-bit
 //     secret, host-only with the __Host- prefix: a browser takes such a
@@ -36,7 +36,7 @@ import (
 //     (planted there by another host) does not pass. The browser secret
 //     never reaches a service.
 
-// BrowserCookie is the name of qits-public's own browser secret.
+// BrowserCookie is the name of public-ingress's own browser secret.
 const BrowserCookie = "__Host-qpb"
 
 // CookieMaxAge is the longest a claim cookie lives: its Max-Age and
@@ -59,7 +59,7 @@ const (
 	valueExtra = issuedLen + 1 + macLen + 1
 )
 
-// cookieMarker starts the name of every cookie qits-public sets for the
+// cookieMarker starts the name of every cookie public-ingress sets for the
 // claim of prefix: "__Secure-qp" and 12 hex digits of the prefix's
 // SHA-256, then "-".
 func cookieMarker(prefix string) string {
@@ -90,7 +90,7 @@ func KeysFromCertificate(src certsource.CertSource) func() [][]byte {
 		}
 		last = cert.PrivateKey
 		m := hmac.New(sha256.New, der)
-		m.Write([]byte("qits-public claim cookies v1"))
+		m.Write([]byte("public-ingress claim cookies v1"))
 		if k := m.Sum(nil); len(keys) == 0 || !hmac.Equal(k, keys[0]) {
 			keys = append([][]byte{k}, keys...)[:min(len(keys)+1, 2)]
 		}
@@ -105,7 +105,7 @@ func (h *Handler) keys() [][]byte {
 	h.keyOnce.Do(func() {
 		h.randomKey = make([]byte, 32)
 		if _, err := rand.Read(h.randomKey); err != nil {
-			panic("qits-public: no random bytes for the cookie key: " + err.Error())
+			panic("public-ingress: no random bytes for the cookie key: " + err.Error())
 		}
 	})
 	return [][]byte{h.randomKey}
@@ -125,7 +125,7 @@ func cookieMAC(key []byte, prefix, name, value, browser, issued string) string {
 // make the header carry a second such pair (a nameless cookie whose value
 // is "__Host-qpb=..." is sent as just that value; Chrome refuses one, a
 // browser may not). So a request with more than one has no secret, and
-// neither has one whose value is not a secret qits-public made: 16 random
+// neither has one whose value is not a secret public-ingress made: 16 random
 // bytes and their MAC under a key it holds. A host that knows a valid
 // secret (its own browser's) can still plant it; a value it made up never
 // counts. With no secret none of the request's claim cookies passes, and
@@ -166,7 +166,7 @@ func (h *Handler) secretValid(v string) bool {
 
 func secretMAC(key, random []byte) []byte {
 	m := hmac.New(sha256.New, key)
-	m.Write([]byte("qits-public browser secret v1\x00"))
+	m.Write([]byte("public-ingress browser secret v1\x00"))
 	m.Write(random)
 	return m.Sum(nil)[:16]
 }
@@ -240,7 +240,7 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 		out = append(out, secret.String())
 	}
 	if refused != "" && sess.FirstWarning(routing.WarnCookie) {
-		h.log().Warn("dropped a Set-Cookie qits-public does not rewrite; later ones of this session are counted in its session-end line",
+		h.log().Warn("dropped a Set-Cookie public-ingress does not rewrite; later ones of this session are counted in its session-end line",
 			"session", sess.ID, "serial", sess.Serial, "prefix", a.prefix, "cookie", cut(refused, 64))
 	}
 	return out
@@ -258,7 +258,7 @@ func (h *Handler) declared(prefix string) []string {
 func (h *Handler) newSecret() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
-		panic("qits-public: no random bytes for a browser secret: " + err.Error())
+		panic("public-ingress: no random bytes for a browser secret: " + err.Error())
 	}
 	return base64.RawURLEncoding.EncodeToString(append(b, secretMAC(h.keys()[0], b)...))
 }

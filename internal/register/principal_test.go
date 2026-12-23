@@ -4,8 +4,8 @@ import (
 	"crypto/x509"
 	"testing"
 
-	"qits.wohlben.eu/qits-public-service/internal/register"
-	"qits.wohlben.eu/qits-public-service/internal/testpki"
+	"qits.wohlben.eu/public-ingress-goservice/internal/register"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
 func TestPrincipal(t *testing.T) {

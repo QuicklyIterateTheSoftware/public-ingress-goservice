@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 )
 
 // capture keeps what a TLS client writes first: its ClientHello.
@@ -120,7 +120,7 @@ func flood(t *testing.T, addr string, hello []byte, rate int) (stop func() int64
 
 func helloOf(protos ...string) []byte {
 	c := &capture{out: make(chan []byte, 1)}
-	go tls.Client(c, &tls.Config{ServerName: "public.qits.example.test", NextProtos: protos}).Handshake()
+	go tls.Client(c, &tls.Config{ServerName: "qits.public.example.test", NextProtos: protos}).Handshake()
 	return <-c.out
 }
 
@@ -141,7 +141,7 @@ func TestAHelloFloodFromOneAddressShedsOnlyItsOwn(t *testing.T) {
 			continue
 		}
 		c := tls.Client(slowReader{raw, 30 * time.Millisecond}, &tls.Config{RootCAs: e.public.Pool(),
-			ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+			ServerName: "qits.public.example.test", NextProtos: []string{"http/1.1"}})
 		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 		if c.Handshake() == nil {
 			// The server's side must have survived too: one byte back proves it.
@@ -169,8 +169,8 @@ func registersSlowly(e *limitedEnv, from string, d time.Duration) bool {
 		return false
 	}
 	defer raw.Close()
-	c := tls.Client(slowReader{raw, d}, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test",
-		NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+	c := tls.Client(slowReader{raw, d}, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test",
+		NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{e.good}})
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	line, err := bufio.NewReader(c).ReadString('\n')
 	return err == nil && line == "registered\n"
@@ -182,7 +182,7 @@ func TestARegistrationFloodFromOneAddressShedsOnlyItsOwn(t *testing.T) {
 	e := startLimited(t, 0, func(f *server.Front) {
 		f.HandshakeTimeout, f.MaxHandshakesPerSource, f.MaxPendingPerSource = 10*time.Second, 16, 64
 	})
-	stop := flood(t, e.addr, helloOf("qits-public/1"), floodRate)
+	stop := flood(t, e.addr, helloOf("public-ingress/1"), floodRate)
 	ok, tries := 0, 20
 	for range tries {
 		if registersSlowly(e, "127.0.0.2", 30*time.Millisecond) {
@@ -227,7 +227,7 @@ func TestARegistrationFloodFromTheSameAddressLocksNoneOut(t *testing.T) {
 	server.SetClock(e.front, func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
 	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
 
-	hello := helloOf("qits-public/1")
+	hello := helloOf("public-ingress/1")
 	var held []net.Conn
 	t.Cleanup(func() {
 		for _, c := range held {
@@ -267,8 +267,8 @@ func TestARegistrationFloodFromTheSameAddressLocksNoneOut(t *testing.T) {
 		g := &gatedConn{Conn: raw, reached: make(chan struct{}), release: release}
 		registered = make(chan bool, 1)
 		go func() {
-			c := tls.Client(g, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test",
-				NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+			c := tls.Client(g, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test",
+				NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{e.good}})
 			_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 			line, err := bufio.NewReader(c).ReadString('\n')
 			registered <- err == nil && line == "registered\n"

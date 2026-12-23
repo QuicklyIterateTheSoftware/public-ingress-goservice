@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"qits.wohlben.eu/qits-public-service/internal/config"
-	"qits.wohlben.eu/qits-public-service/internal/testpki"
+	"qits.wohlben.eu/public-ingress-goservice/internal/config"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
 // declaration reads the top-level keys of .config/qits/deployments.yml.
@@ -32,7 +32,7 @@ func declaration(t *testing.T) map[string]string {
 	return keys
 }
 
-// Criterion 1 of qits-3523, as far as this repository states it: qits-public
+// Criterion 1 of qits-3523, as far as this repository states it: public-ingress
 // is attached to no network a private service is on. It is isolated, has no
 // route (no edge reaches it), no idp client or database, and publishes only
 // the public port.
@@ -113,11 +113,11 @@ func TestTheImageRunsAsAUserWithTheNetAdminFileCapability(t *testing.T) {
 	if user != "1001:0" {
 		t.Errorf("the image runs as %q, want 1001:0", user)
 	}
-	if !strings.Contains(string(raw), "--chown=0:0 --chmod=0755 /out/qits-public") {
+	if !strings.Contains(string(raw), "--chown=0:0 --chmod=0755 /out/public-ingress") {
 		t.Error("the binary is not root-owned and read-only for the service's user")
 	}
 	// Only the binary gains NET_ADMIN, and only when it starts.
-	if !strings.Contains(string(raw), "\nRUN setcap cap_net_admin+ep /work/qits-public\n") {
+	if !strings.Contains(string(raw), "\nRUN setcap cap_net_admin+ep /work/public-ingress\n") {
 		t.Error("the binary carries no NET_ADMIN file capability")
 	}
 }
@@ -128,7 +128,7 @@ func TestTheImageRunsAsAUserWithTheNetAdminFileCapability(t *testing.T) {
 // the removed QITS_PUBLIC_CLIENT_ADDRESSES (the start refuses it).
 func TestTheServicePublishesInHostModeOnly(t *testing.T) {
 	if mode := declaration(t)["publish_mode"]; mode != "host" {
-		t.Fatalf("publish_mode %v, want host: qits-public needs every client's own address", mode)
+		t.Fatalf("publish_mode %v, want host: public-ingress needs every client's own address", mode)
 	}
 	for _, f := range []string{filepath.Join("docker", "Dockerfile"), filepath.Join(".config", "qits", "deployments.yml")} {
 		raw, err := os.ReadFile(f)

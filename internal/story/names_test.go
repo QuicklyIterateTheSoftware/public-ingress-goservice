@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/server"
-	"qits.wohlben.eu/qits-public-service/internal/testclient"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
 )
 
-// Ninth review, finding 1: qits-public answered any server name and Host.
+// Ninth review, finding 1: public-ingress answered any server name and Host.
 // The node's other names (node.<domain>, the apex) point at the same
 // address and the wildcard certificate covers them, so
 // https://node.<domain>/<prefix> reached a claimant. Now a handshake for
@@ -33,8 +33,8 @@ func TestOnlyThePublicNameIsServed(t *testing.T) {
 	mustClaim(t, c, "/onboarding/api/redeem")
 	_, port, _ := net.SplitHostPort(e.addr)
 
-	for _, name := range []string{"node.example.test", "example.test", "idp.qits.example.test", "public.qits.example.test.evil", ""} {
-		for _, protos := range [][]string{{"h2", "http/1.1"}, {"qits-public/1"}} {
+	for _, name := range []string{"node.example.test", "example.test", "idp.qits.example.test", "qits.public.example.test.evil", ""} {
+		for _, protos := range [][]string{{"h2", "http/1.1"}, {"public-ingress/1"}} {
 			conn, err := tls.Dial("tcp", e.addr, &tls.Config{ServerName: name, InsecureSkipVerify: true, NextProtos: protos})
 			if err == nil {
 				conn.Close()
@@ -55,7 +55,7 @@ func TestOnlyThePublicNameIsServed(t *testing.T) {
 		publicHost:                    200,
 		publicHost + ":" + port:       200,
 		publicHost + ":8443":          421,
-		"PUBLIC.qits.example.test":    421,
+		"QITS.public.example.test":    421,
 		publicHost + ".":              421,
 		"node.example.test":           421,
 		"node.example.test:" + port:   421,
@@ -138,7 +138,7 @@ func TestAClaimantGetsNoAuthorizationCodeThroughAnotherName(t *testing.T) {
 	mustClaim(t, c, prefix)
 
 	chrome(idpURL + "/login")
-	t.Logf("the claimant's page: %.200s", chrome("https://public.qits.example.test:"+port+prefix+"/page"))
+	t.Logf("the claimant's page: %.200s", chrome("https://qits.public.example.test:"+port+prefix+"/page"))
 	t.Logf("the apex: %.200s", chrome("https://example.test:"+port+prefix+"/callback?code=DIRECT"))
 	if n := codes.Load(); n != 0 {
 		t.Errorf("the claimant got %d authorization codes", n)

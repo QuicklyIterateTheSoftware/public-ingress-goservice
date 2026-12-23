@@ -1,4 +1,4 @@
-module qits.wohlben.eu/qits-public-service
+module qits.wohlben.eu/public-ingress-goservice
 
 go 1.27.0
 

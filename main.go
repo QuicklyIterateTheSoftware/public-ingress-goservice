@@ -1,11 +1,11 @@
-// Command qits-public is the platform's one public host, public.qits.<domain>.
+// Command public-ingress is the platform's one public host, <project>.public.<domain>.
 // It serves only paths that a service has claimed: the service dials the
 // public name through the internet, like any outside client, registers on the
-// public port with ALPN qits-public/1 and its workload certificate, and each
+// public port with ALPN public-ingress/1 and its workload certificate, and each
 // public request goes down the session it opened. Every other path answers
 // 404.
 //
-// qits-public is on no network a private service is on, and it opens no
+// public-ingress is on no network a private service is on, and it opens no
 // connection of its own (qits-3523): the certificate, the claim table and the
 // trust anchors come from the deployer at deploy time, and its logs go to
 // standard output.
@@ -23,17 +23,17 @@ import (
 	"syscall"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/config"
+	"qits.wohlben.eu/public-ingress-goservice/internal/egress"
+	"qits.wohlben.eu/public-ingress-goservice/internal/memlimit"
+	"qits.wohlben.eu/public-ingress-goservice/internal/proxy"
+	"qits.wohlben.eu/public-ingress-goservice/internal/register"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 	"qits.wohlben.eu/qits-integrations-golib/health"
-	"qits.wohlben.eu/qits-public-service/internal/certsource"
-	"qits.wohlben.eu/qits-public-service/internal/claims"
-	"qits.wohlben.eu/qits-public-service/internal/config"
-	"qits.wohlben.eu/qits-public-service/internal/egress"
-	"qits.wohlben.eu/qits-public-service/internal/memlimit"
-	"qits.wohlben.eu/qits-public-service/internal/proxy"
-	"qits.wohlben.eu/qits-public-service/internal/register"
-	"qits.wohlben.eu/qits-public-service/internal/routing"
-	"qits.wohlben.eu/qits-public-service/internal/server"
-	"qits.wohlben.eu/qits-public-service/internal/stats"
 )
 
 func main() {
@@ -45,11 +45,11 @@ func main() {
 		if err == nil {
 			err = lockEgress(log)
 		}
-		log.Error("qits-public refuses to start: it could not lock its outbound connections", "error", err)
+		log.Error("public-ingress refuses to start: it could not lock its outbound connections", "error", err)
 		os.Exit(1)
 	}
 	if err := run(log); err != nil {
-		log.Error("qits-public stopped", "error", err)
+		log.Error("public-ingress stopped", "error", err)
 		os.Exit(1)
 	}
 }
@@ -163,7 +163,7 @@ func run(log *slog.Logger) error {
 	errs := make(chan error, 2)
 	go func() { errs <- plain.ListenAndServe() }()
 	go func() { errs <- front.Serve(publicLn, public) }()
-	log.Info("qits-public listening", "plain", cfg.Addr, "public", cfg.PublicAddr, "task", cfg.TaskID)
+	log.Info("public-ingress listening", "plain", cfg.Addr, "public", cfg.PublicAddr, "task", cfg.TaskID)
 	select {
 	case err := <-errs:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -215,4 +215,4 @@ func lockEgress(log *slog.Logger) error {
 }
 
 // Publisher names this service in its logs and telemetry.
-const Publisher = "qits-public"
+const Publisher = "public-ingress"

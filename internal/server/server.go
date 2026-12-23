@@ -11,14 +11,14 @@ import (
 	"strings"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 	"qits.wohlben.eu/qits-integrations-golib/health"
-	"qits.wohlben.eu/qits-public-service/internal/certsource"
-	"qits.wohlben.eu/qits-public-service/internal/stats"
 )
 
 // Plain is the plain listener's handler: health under /q, for the
 // container's own health check (curl on localhost). No edge routes to it:
-// qits-public is on no network another service is on. The service has no
+// public-ingress is on no network another service is on. The service has no
 // API of its own, so it has no OpenAPI document; health probes stay out of
 // one, as in qits-githost-goservice.
 func Plain(probes *health.Registry) http.Handler {
@@ -42,7 +42,7 @@ func NotFound() http.Handler {
 // a claiming service's own HSTS would act on every claimant's paths.
 const HSTS = "max-age=31536000"
 
-// HostPolicy is qits-public's own Content-Security-Policy, on every
+// HostPolicy is public-ingress's own Content-Security-Policy, on every
 // answer. frame-ancestors: no page may be framed. sandbox: every page gets
 // an opaque origin, with scripts and forms but without allow-same-origin,
 // popups or downloads. The public host shares its site, and the platform
@@ -136,7 +136,7 @@ const (
 // to a request whose Host (HTTP/2: :authority) is not exactly host, with no
 // port or one of ports, or whose connection's server name is another.
 // The node's other names reach the same address and the wildcard
-// certificate covers them; qits-public answers for its own name only.
+// certificate covers them; public-ingress answers for its own name only.
 func OnlyHost(host string, ports []string, counts *stats.Stats, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name, port, hasPort := strings.Cut(r.Host, ":")

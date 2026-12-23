@@ -2,7 +2,7 @@
 // a stream of the session that claimed its path, and answers 404 for a path
 // nobody declared.
 //
-// qits-public dials nothing for a public request: every request goes down a
+// public-ingress dials nothing for a public request: every request goes down a
 // socket a service opened.
 package proxy
 
@@ -21,10 +21,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"qits.wohlben.eu/qits-public-service/internal/claims"
-	"qits.wohlben.eu/qits-public-service/internal/routing"
-	"qits.wohlben.eu/qits-public-service/internal/server"
-	"qits.wohlben.eu/qits-public-service/internal/stats"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 )
 
 // PrefixHeader names the claimed prefix a request matched (contract C4).
@@ -36,7 +36,7 @@ type Handler struct {
 	// Table is the claim table held, for the hold of a new task.
 	Table func() *claims.Table
 	// PublicHost is the forwarded Host and X-Forwarded-Host:
-	// public.qits.<domain>.
+	// <project>.public.<domain>.
 	PublicHost string
 	// CookieKeys are the keys of the claim cookies' MAC (cookies.go): the
 	// first signs, every one verifies. main derives them from the public
@@ -319,7 +319,7 @@ func (h *Handler) wait(ctx context.Context, p string) (string, *routing.Session,
 // parameter, as in `/a/..;/x`, which some servers strip before they resolve
 // the dots; the claim grammar never holds one), a backslash, a control
 // byte, and an encoded slash or backslash (%2F, %5C), which the service
-// could decode into a segment boundary qits-public did not match on.
+// could decode into a segment boundary public-ingress did not match on.
 func canonical(u *url.URL) bool {
 	p := u.Path
 	if p == "" || p[0] != '/' {
@@ -434,7 +434,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 
 // errUpgrade ends an answer that switches protocols although the request
 // asked for none (502).
-var errUpgrade = errors.New("the service switched protocols; qits-public forwards no upgrades")
+var errUpgrade = errors.New("the service switched protocols; public-ingress forwards no upgrades")
 
 // strip removes what a public client may not tell the service: forwarding
 // headers, the headers other proxies use to name the client, its address

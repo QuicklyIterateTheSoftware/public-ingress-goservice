@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/bounded"
+	"qits.wohlben.eu/public-ingress-goservice/internal/bounded"
 )
 
 // The request rate per address: 50 requests per second, a burst of 100,

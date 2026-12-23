@@ -1,6 +1,6 @@
 // Package config reads the service's settings from the environment.
 //
-// qits-public makes no call of its own (qits-3523): everything it needs to
+// public-ingress makes no call of its own (qits-3523): everything it needs to
 // decide comes in its environment at deploy time. A missing or broken value
 // stops the start.
 package config
@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 )
 
 // Config is every setting the service reads. Load fills it from the
@@ -27,7 +27,7 @@ type Config struct {
 	Addr string
 	// PublicAddr is the public TLS listener (QITS_PUBLIC_ADDR, default
 	// :8443), published as 443. It serves the public requests and, with ALPN
-	// qits-public/1, the registration of the claiming services.
+	// public-ingress/1, the registration of the claiming services.
 	PublicAddr string
 	// CertFile and KeyFile are the public certificate chain and its key, PEM
 	// (QITS_TLS_CERT_FILE and QITS_TLS_KEY_FILE, set by the deployer for
@@ -42,7 +42,7 @@ type Config struct {
 	// stop_grace_period; the release is stop-first, so the drain is dark).
 	DrainTimeout time.Duration
 	// PublicHost is the public name, sent as X-Forwarded-Host
-	// (QITS_PUBLIC_HOST, default public.qits.<QITS_DOMAIN>).
+	// (QITS_PUBLIC_HOST, default <project>.public.<QITS_DOMAIN>).
 	PublicHost string
 	// Claims is the claim table (QITS_PUBLIC_CLAIM_TABLE, JSON of contract
 	// C2), handed over by the deployer. Required.
@@ -278,11 +278,11 @@ func Load() (Config, error) {
 		return c, err
 	}
 	// The per-address caps and rates need each client's own address, so
-	// qits-public publishes in host mode only; the setting that once turned
+	// public-ingress publishes in host mode only; the setting that once turned
 	// them off for swarm's ingress mode is gone, and a deployment that
 	// still sets it stops here rather than run with caps it did not mean.
 	if _, set := os.LookupEnv("QITS_PUBLIC_CLIENT_ADDRESSES"); set {
-		return c, errors.New("QITS_PUBLIC_CLIENT_ADDRESSES is removed: qits-public needs every client's own address " +
+		return c, errors.New("QITS_PUBLIC_CLIENT_ADDRESSES is removed: public-ingress needs every client's own address " +
 			"and publishes in host mode only (publish_mode: host); unset it")
 	}
 	if c.MaxRequestsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", 8, 1024); err != nil {

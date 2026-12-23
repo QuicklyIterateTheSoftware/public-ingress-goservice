@@ -1,6 +1,6 @@
 // Package testclient is a small claiming service for the story tests: the
 // client side of the registration API (contract C3), dialling the public
-// port with ALPN qits-public/1 and a workload certificate. The real client is
+// port with ALPN public-ingress/1 and a workload certificate. The real client is
 // qits-integrations-golib publicclaim. Test support only.
 package testclient
 
@@ -19,10 +19,10 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
-	"qits.wohlben.eu/qits-public-service/internal/register"
+	"qits.wohlben.eu/public-ingress-goservice/internal/register"
 )
 
-// Client is one session to one qits-public task.
+// Client is one session to one public-ingress task.
 type Client struct {
 	instance string
 	Session  *yamux.Session
@@ -41,7 +41,7 @@ type Options struct {
 	Cert       tls.Certificate
 	Roots      *x509.CertPool
 	ServerName string
-	// ALPN overrides the protocol offered; default qits-public/1.
+	// ALPN overrides the protocol offered; default public-ingress/1.
 	ALPN []string
 	// Chain is sent after Cert's own certificate (an intermediate).
 	Chain [][]byte
@@ -135,7 +135,7 @@ func (c *Client) ClaimAs(instance string, prefixes ...string) (register.Message,
 	return c.Claim(prefixes...)
 }
 
-// Serve answers every stream qits-public opens with handler.
+// Serve answers every stream public-ingress opens with handler.
 func (c *Client) Serve(handler http.Handler) {
 	c.server = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	ln := newListener(c.Session)
@@ -197,7 +197,7 @@ func (c *Client) Release(ctx context.Context) error {
 	if err := c.send(register.Message{Op: "release"}); err != nil {
 		return err
 	}
-	// Give qits-public the release before the listener stops accepting.
+	// Give public-ingress the release before the listener stops accepting.
 	time.Sleep(100 * time.Millisecond)
 	var err error
 	if c.server != nil {

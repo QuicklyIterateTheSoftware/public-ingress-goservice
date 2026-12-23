@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/testpki"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
 const table = `{"version":3,"claims":[{"principal":"application:qits-onboarding-service","prefix":"/onboarding/api/redeem"}]}`
@@ -39,7 +39,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Addr != ":8080" || c.PublicAddr != ":8443" || c.CertFile != DefaultCertFile || c.KeyFile != DefaultKeyFile ||
-		c.CertInterval != time.Minute || c.DrainTimeout != 10*time.Second || c.PublicHost != "public.qits.example.test" ||
+		c.CertInterval != time.Minute || c.DrainTimeout != 10*time.Second || c.PublicHost != "qits.public.example.test" ||
 		c.HoldWindow != 30*time.Second || c.HoldMax != 10*time.Second || c.TaskID == "" ||
 		c.MaxClientValidity != 24*time.Hour+10*time.Minute || c.FailureBurst != 20 || c.FailureRefill != 3*time.Second ||
 		c.SummaryInterval != 5*time.Minute || c.MaxRegistering != 64 || c.HandshakeTimeout != 10*time.Second ||
@@ -57,7 +57,7 @@ func TestDefaults(t *testing.T) {
 }
 
 // Missing configuration stops the start: no domain, no claim table, no
-// anchors, an anchor that is no CA. qits-public needs no idp client: none of
+// anchors, an anchor that is no CA. public-ingress needs no idp client: none of
 // QITS_RESOURCE_IDP_* is read.
 func TestMissingConfigurationStopsTheStart(t *testing.T) {
 	ca := testpki.NewCA(t, "anchors")

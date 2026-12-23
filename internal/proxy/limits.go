@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/routing"
-	"qits.wohlben.eu/qits-public-service/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 )
 
 // Limits bound the forwarded requests. Zero means the default, never no

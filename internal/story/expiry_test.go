@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/testclient"
-	"qits.wohlben.eu/qits-public-service/internal/testpki"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
 func onboardingCert(e *env, t *testing.T, notBefore time.Time, validity time.Duration) testclient.Options {

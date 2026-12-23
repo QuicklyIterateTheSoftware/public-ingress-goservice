@@ -210,7 +210,7 @@ func TestAClaimantGetsNothingOfThePlatformSession(t *testing.T) {
 	chrome := chromeAt(t, "--host-resolver-rules=MAP *.example.test 127.0.0.1")
 	e := start(t, options{})
 	_, port, _ := net.SplitHostPort(e.addr)
-	public := "https://public.qits.example.test:" + port + "/onboarding/api/redeem"
+	public := "https://qits.public.example.test:" + port + "/onboarding/api/redeem"
 
 	idpSaw := &requests{}
 	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -326,7 +326,7 @@ fetch(%q, {method: "POST", credentials: "include", mode: "no-cors", body: "x"})
 	}
 }
 
-// marker is the start of the names of the claim's cookies, as qits-public
+// marker is the start of the names of the claim's cookies, as public-ingress
 // writes them.
 func marker(prefix string) string {
 	sum := sha256.Sum256([]byte(prefix))
@@ -336,7 +336,7 @@ func marker(prefix string) string {
 // One claim's cookies stay off the others' requests, and a cookie bomb of
 // one claim leaves the others working. A cookie another host of the domain
 // plants under the claim's marker (Domain=<parent>) never reaches the
-// claimant, also when it is a valid one the attacker got from qits-public
+// claimant, also when it is a valid one the attacker got from public-ingress
 // in their own browser: it is bound to that browser's secret, which no
 // other host can set (checked here too).
 func TestOneClaimsCookiesStayWithIt(t *testing.T) {
@@ -344,7 +344,7 @@ func TestOneClaimsCookiesStayWithIt(t *testing.T) {
 	fresh := chromeAt(t, "--host-resolver-rules=MAP *.example.test 127.0.0.1")
 	e := start(t, options{})
 	_, port, _ := net.SplitHostPort(e.addr)
-	base := "https://public.qits.example.test:" + port
+	base := "https://qits.public.example.test:" + port
 	leak := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "received Cookie: "+r.Header.Get("Cookie"))
 	})
@@ -388,7 +388,7 @@ func TestOneClaimsCookiesStayWithIt(t *testing.T) {
 		"__Host-qpb=" + secret + "; Path=/; Secure; Max-Age=600",
 		// A nameless cookie whose value reads as the secret: Chrome (as
 		// tested) refuses it, while it keeps a nameless one without "="
-		// and sends it as its bare value. qits-public does not rely on
+		// and sends it as its bare value. public-ingress does not rely on
 		// that: a request with two secrets has none.
 		"=__Host-qpb=" + secret + "; Domain=example.test; Path=/onboarding/api/redeem; Secure; Max-Age=600",
 		"qitsnameless; Domain=example.test; Path=/onboarding/api/redeem; Secure; Max-Age=600",
@@ -466,7 +466,7 @@ func TestAClaimantsPageCannotReadAPrivateAPI(t *testing.T) {
 	})))
 	defer private.Close()
 	proxy := connectProxy(t, map[string]string{
-		"public.qits.example.test:443":   e.addr,
+		"qits.public.example.test:443":   e.addr,
 		"projects.qits.example.test:443": private.Listener.Addr().String(),
 	})
 	chrome := chromeAt(t, "--proxy-server=http://"+proxy)
@@ -481,7 +481,7 @@ fetch("https://projects.qits.example.test/api/projects", {credentials: "include"
 	}))
 	mustClaim(t, c, "/onboarding/api/redeem")
 	t.Logf("sign in on the private side: %s", chrome("https://projects.qits.example.test/login"))
-	got := chrome("https://public.qits.example.test/onboarding/api/redeem/page")
+	got := chrome("https://qits.public.example.test/onboarding/api/redeem/page")
 	t.Logf("open the claimant's public page: %s", got)
 	if !strings.HasPrefix(got, "blocked:") {
 		t.Errorf("the page read a private API: %q", got)

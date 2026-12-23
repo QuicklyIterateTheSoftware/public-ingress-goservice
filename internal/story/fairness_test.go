@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 )
 
 // counting wraps h and counts the requests running in it.

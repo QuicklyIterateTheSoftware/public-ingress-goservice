@@ -30,7 +30,7 @@ const (
 var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
 
 // reserved are prefixes no service may claim, nor a prefix under them,
-// whatever the claim table says: qits-public's own (/q, /.well-known), and
+// whatever the claim table says: public-ingress's own (/q, /.well-known), and
 // those that carry platform meaning for sign-in (/auth, /idp, /authorize,
 // /token, /oauth, /oauth2, /oidc), so a redirect target under one of them
 // on the public host is never a claimant's.

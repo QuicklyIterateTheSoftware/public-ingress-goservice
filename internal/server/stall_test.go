@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/server"
-	"qits.wohlben.eu/qits-public-service/internal/testpki"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
 // stallClient is the client half of TestARegistrationStalledAfterItsCertificateStaysCounted,
@@ -43,8 +43,8 @@ func stallClient(addr string) error {
 				return
 			}
 			cc := &cutConn{Conn: raw}
-			c := tls.Client(cc, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
-				NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{cert}})
+			c := tls.Client(cc, &tls.Config{InsecureSkipVerify: true, ServerName: "qits.public.example.test",
+				NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{cert}})
 			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 			_ = c.Handshake()
 			if cc.cut {
@@ -171,8 +171,8 @@ func (c *cutConn) Write(p []byte) (int, error) {
 func TestOnlyAnApplicationCertificateRegisters(t *testing.T) {
 	e := startLimited(t, 0)
 	for name, cert := range map[string]tls.Certificate{"application": e.good, "user": e.user} {
-		c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test",
-			NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{cert}})
+		c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test",
+			NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{cert}})
 		registered := false
 		if err == nil {
 			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
@@ -202,7 +202,7 @@ func TestARegistrationWithItsCertificateSurvivesAFloodWithout(t *testing.T) {
 	done := make(chan bool)
 	go func() { done <- registersSlowly(e, "127.0.0.2", 0) }()
 	<-inCheck
-	hello := helloOf("qits-public/1")
+	hello := helloOf("public-ingress/1")
 	var conns []net.Conn
 	for i := range 200 {
 		d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(fmt.Sprintf("127.0.0.%d", 2+i%20))}}
@@ -228,8 +228,8 @@ func TestARegistrationWithItsCertificateSurvivesAFloodWithout(t *testing.T) {
 // of the certificate (flightGap).
 func TestARegistrationNeedsTLS13(t *testing.T) {
 	e := startLimited(t, 0)
-	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test",
-		NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}, MaxVersion: tls.VersionTLS12})
+	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test",
+		NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{e.good}, MaxVersion: tls.VersionTLS12})
 	if err == nil {
 		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 		n, _ := c.Read(make([]byte, 16))

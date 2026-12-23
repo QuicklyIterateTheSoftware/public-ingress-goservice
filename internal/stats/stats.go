@@ -1,5 +1,5 @@
-// Package stats counts what qits-public did and writes it as one summary
-// log line per interval. qits-public exports no metrics (it opens no
+// Package stats counts what public-ingress did and writes it as one summary
+// log line per interval. public-ingress exports no metrics (it opens no
 // connection, qits-3523), so this line is what an operator reads instead.
 package stats
 

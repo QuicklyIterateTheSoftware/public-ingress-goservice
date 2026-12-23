@@ -21,9 +21,9 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/claims"
-	"qits.wohlben.eu/qits-public-service/internal/routing"
-	"qits.wohlben.eu/qits-public-service/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 )
 
 // testKey is the cookie MAC key of answerProxy; testBrowser a browser
@@ -75,7 +75,7 @@ func answerProxyDeclaring(t *testing.T, cookies []string, service http.HandlerFu
 	if _, _, ok := reg.Claim(sess, []string{"/b"}); !ok {
 		t.Fatal("claim")
 	}
-	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicHost: "public.qits.example",
+	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicHost: "qits.public.example",
 		CookieKeys: func() [][]byte { return [][]byte{testKey} },
 		Started:    time.Now().Add(-time.Hour)}
 	srv := httptest.NewServer(h)
@@ -117,7 +117,7 @@ func getB(t *testing.T, srv *httptest.Server, path string, header http.Header) *
 }
 
 // Sixth review, finding 1: Go does not trim attribute names ("Path =/"),
-// Chrome does and would store Path=/ and a parent Domain. qits-public writes
+// Chrome does and would store Path=/ and a parent Domain. public-ingress writes
 // every cookie anew, under the claim's __Host- marker: Path=/, never a
 // Domain (seventh review: only this host can set such a cookie).
 func TestCookiesAreWrittenAnew(t *testing.T) {
@@ -307,27 +307,27 @@ func TestOnlyAllowlistedHeadersPass(t *testing.T) {
 		{"Location", "../c/x", ""},
 		{"Location", "/c/x", ""},
 		{"Location", "/b/..;/c", ""},
-		{"Location", "https://public.qits.example/b/z", "/b/z"},
-		{"Location", "https://public.qits.example/c", ""},
+		{"Location", "https://qits.public.example/b/z", "/b/z"},
+		{"Location", "https://qits.public.example/c", ""},
 		{"Location", "https://idp.example/login?x=1", "https://idp.example/login?x=1"},
 		{"Location", "//idp.example/login", "https://idp.example/login"},
 		{"Location", "http://idp.example/", ""},
 		{"Location", "javascript:alert(1)", ""},
 		{"Location", "https://u:p@idp.example/", ""},
 		// Spellings of the public host a browser reads as the same origin.
-		{"Location", "https://public.qits.example:443/c", ""},
-		{"Location", "https://public.qits.example:443/b/z", "/b/z"},
-		{"Location", "https://public.qits.example./c", ""},
+		{"Location", "https://qits.public.example:443/c", ""},
+		{"Location", "https://qits.public.example:443/b/z", "/b/z"},
+		{"Location", "https://qits.public.example./c", ""},
 		{"Location", "https://PUBLIC.Qits.Example/c", ""},
 		{"Location", "https://PUBLIC.Qits.Example./b/z", "/b/z"},
-		{"Location", "https://public.qits.example:8443/b/z", ""},
-		{"Location", "//public.qits.example/c", ""},
-		{"Location", "//public.qits.example/b/z", "/b/z"},
-		{"Location", `/\public.qits.example/c`, ""},
-		{"Location", `\\public.qits.example/c`, ""},
-		{"Location", "https:public.qits.example/c", ""},
-		{"Location", "https:///public.qits.example/c", ""},
-		{"Location", "https://x@public.qits.example/b/z", ""},
+		{"Location", "https://qits.public.example:8443/b/z", ""},
+		{"Location", "//qits.public.example/c", ""},
+		{"Location", "//qits.public.example/b/z", "/b/z"},
+		{"Location", `/\qits.public.example/c`, ""},
+		{"Location", `\\qits.public.example/c`, ""},
+		{"Location", "https:qits.public.example/c", ""},
+		{"Location", "https:///qits.public.example/c", ""},
+		{"Location", "https://x@qits.public.example/b/z", ""},
 		{"Location", "/b/%2e%2e/c", ""},
 		{"Location", "/b/%2E%2E%2Fc", ""},
 		{"Location", "/b/z/%2e%2e/%2e%2e/c", ""},
@@ -351,7 +351,7 @@ func TestOnlyAllowlistedHeadersPass(t *testing.T) {
 		res := getB(t, srv, "/b/x", nil)
 		got := res.Header.Values(c.name)
 		if c.name == "Content-Security-Policy" && len(got) > 0 {
-			got = got[:len(got)-1] // qits-public's own, always last
+			got = got[:len(got)-1] // public-ingress's own, always last
 		}
 		if c.name == "Content-Type" && c.want == "" {
 			// Go's server sniffs a type for an answer that has none.
@@ -363,7 +363,7 @@ func TestOnlyAllowlistedHeadersPass(t *testing.T) {
 	}
 }
 
-// The service's policy stays beside qits-public's; a browser enforces both.
+// The service's policy stays beside public-ingress's; a browser enforces both.
 func TestTheHostsSecurityHeadersWin(t *testing.T) {
 	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "frame-ancestors *")
@@ -554,7 +554,7 @@ func TestTheCookieKeyComesFromTheCertificate(t *testing.T) {
 }
 
 // Ninth review, finding 3: the browser secret is self-authenticating. A
-// value qits-public did not make (another host's guess, an old 22-character
+// value public-ingress did not make (another host's guess, an old 22-character
 // one, one made under another key) is no secret: no claim cookie passes,
 // even one whose MAC holds with that value, and the answer sets a new one.
 func TestAMadeUpBrowserSecretIsNone(t *testing.T) {

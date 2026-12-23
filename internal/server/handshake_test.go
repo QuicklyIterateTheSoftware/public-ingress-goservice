@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/server"
-	"qits.wohlben.eu/qits-public-service/internal/stats"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 )
 
 // endsWithin reads raw until it fails and tells whether the server closed
@@ -84,8 +84,8 @@ func TestABigClientCertificateIsRefused(t *testing.T) {
 	hold := make(chan struct{})
 	defer close(hold)
 	w := &stallWriter{Conn: raw, limit: 240000, hold: hold, stalled: make(chan struct{})}
-	c := tls.Client(w, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
-		NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
+	c := tls.Client(w, &tls.Config{InsecureSkipVerify: true, ServerName: "qits.public.example.test",
+		NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
 	done := make(chan struct{})
 	go func() { _ = c.Handshake(); close(done) }()
 	// Read the raw connection only once the TLS client reads no more.
@@ -164,7 +164,7 @@ func TestSilentConnectionsAreShedBeforeRunningHandshakes(t *testing.T) {
 	}
 	defer raw.Close()
 	c := tls.Client(slowReader{raw, 500 * time.Millisecond}, &tls.Config{RootCAs: e.public.Pool(),
-		ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+		ServerName: "qits.public.example.test", NextProtos: []string{"http/1.1"}})
 	done := make(chan error, 1)
 	go func() { done <- c.Handshake() }()
 	time.Sleep(200 * time.Millisecond) // the ClientHello arrives
@@ -203,7 +203,7 @@ func TestStalledHandshakesDoNotLockOutANewClient(t *testing.T) {
 		}
 		defer raw.Close()
 		c := tls.Client(slowReader{raw, time.Minute}, &tls.Config{RootCAs: e.public.Pool(),
-			ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+			ServerName: "qits.public.example.test", NextProtos: []string{"http/1.1"}})
 		go func() { _ = c.Handshake() }()
 		time.Sleep(20 * time.Millisecond)
 	}

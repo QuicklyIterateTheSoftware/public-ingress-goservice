@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/testclient"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
 )
 
 // countWriter counts the log's lines and bytes.

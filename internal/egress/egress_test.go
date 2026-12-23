@@ -150,7 +150,7 @@ func TestAnUnlockedProcessWouldNotStart(t *testing.T) {
 }
 
 func TestOnlyAnEmptyStatusIsUnprivileged(t *testing.T) {
-	good := `Name:	qits-public
+	good := `Name:	public-ingress
 Uid:	1001	1001	1001	1001
 Gid:	1001	1001	1001	1001
 CapInh:	0000000000000000

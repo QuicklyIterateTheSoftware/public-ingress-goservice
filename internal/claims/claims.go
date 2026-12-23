@@ -1,7 +1,7 @@
 // Package claims holds the public claim table: which principal may claim
 // which prefix. qits-deployments builds it from the services'
-// .config/qits/public.yml (contract C2) and hands it to qits-public at deploy
-// time in QITS_PUBLIC_CLAIM_TABLE, as it hands over the certificate. qits-public
+// .config/qits/public.yml (contract C2) and hands it to public-ingress at deploy
+// time in QITS_PUBLIC_CLAIM_TABLE, as it hands over the certificate. public-ingress
 // fetches nothing: a new table comes with a new task (qits-3523).
 package claims
 
@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"qits.wohlben.eu/qits-public-service/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
 // Claim is one granted prefix. Only Principal and Prefix decide anything here.
@@ -24,7 +24,7 @@ type Claim struct {
 	DeployedVersion string `json:"deployedVersion,omitempty"`
 	Prefix          string `json:"prefix"`
 	// Cookies are the cookie names the service may set under this prefix
-	// (public.yml `cookies:`); qits-public drops every other name.
+	// (public.yml `cookies:`); public-ingress drops every other name.
 	Cookies []string `json:"cookies,omitempty"`
 }
 
@@ -32,7 +32,7 @@ type Claim struct {
 // domain (Chrome) and evicts the oldest past that, the platform's login
 // cookies included. A claim cookie is host-only with Path=<prefix>, so each
 // declared (prefix, name) pair is at most one cookie in the jar, whatever
-// the service sends. With qits-public's own __Host-qpb the public host holds
+// the service sends. With public-ingress's own __Host-qpb the public host holds
 // at most MaxCookies+1 = 32 cookies, at most MaxCookiesPerApplication of
 // them for one application across all its prefixes. That leaves 148 of 180
 // to the platform's other hosts.

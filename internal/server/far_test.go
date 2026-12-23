@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/server"
-	"qits.wohlben.eu/qits-public-service/internal/testpki"
+	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
 // delayProxy carries TCP connections to addr from the local address from,
@@ -133,8 +133,8 @@ func registersVia(e *limitedEnv, p *delayProxy) bool {
 		return false
 	}
 	defer raw.Close()
-	c := tls.Client(raw, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test",
-		NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+	c := tls.Client(raw, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test",
+		NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{e.good}})
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	line, err := bufio.NewReader(c).ReadString('\n')
 	return err == nil && line == "registered\n"
@@ -189,8 +189,8 @@ func stallFlood(addr string) error {
 					time.Sleep(10 * time.Millisecond)
 					continue
 				}
-				c := tls.Client(&cutConn{Conn: raw}, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
-					NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{cert}})
+				c := tls.Client(&cutConn{Conn: raw}, &tls.Config{InsecureSkipVerify: true, ServerName: "qits.public.example.test",
+					NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{cert}})
 				_ = c.SetDeadline(end)
 				_ = c.Handshake()
 				_ = raw.SetReadDeadline(end)
@@ -313,7 +313,7 @@ func TestAFarRegistrationFromTheStallFloodsAddressGetsThrough(t *testing.T) {
 		return c
 	}
 	// hellos sends n registration ClientHellos, each awaited before the next.
-	hello := helloOf("qits-public/1")
+	hello := helloOf("public-ingress/1")
 	hellos := func(n int) {
 		t.Helper()
 		for range n {
@@ -332,8 +332,8 @@ func TestAFarRegistrationFromTheStallFloodsAddressGetsThrough(t *testing.T) {
 	stalls := func(n int) {
 		t.Helper()
 		for range n {
-			c := tls.Client(&cutConn{Conn: dial()}, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
-				NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+			c := tls.Client(&cutConn{Conn: dial()}, &tls.Config{InsecureSkipVerify: true, ServerName: "qits.public.example.test",
+				NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{e.good}})
 			_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 			go func() { _ = c.Handshake() }()
 			select {
@@ -360,8 +360,8 @@ func TestAFarRegistrationFromTheStallFloodsAddressGetsThrough(t *testing.T) {
 	g := &gatedConn{Conn: raw, reached: make(chan struct{}), release: afterHello}
 	registered := make(chan bool, 1)
 	go func() {
-		c := tls.Client(g, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test",
-			NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+		c := tls.Client(g, &tls.Config{RootCAs: e.public.Pool(), ServerName: "qits.public.example.test",
+			NextProtos: []string{"public-ingress/1"}, Certificates: []tls.Certificate{e.good}})
 		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 		line, err := bufio.NewReader(c).ReadString('\n')
 		registered <- err == nil && line == "registered\n"
