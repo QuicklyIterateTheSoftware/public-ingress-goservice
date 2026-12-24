@@ -48,7 +48,7 @@ var answerHeaders = map[string]func(v string, a *answer) string{
 	"Allow":            tokenList,
 	"Www-Authenticate": bearerChallenge,
 	// A service's signature over its answer, for a client that knows its key.
-	"Answer-Signature": compactJWS,
+	"Answer-Signature": signature,
 	// CORS, never with credentials (see corsOrigin).
 	"Access-Control-Allow-Origin":   corsOrigin,
 	"Access-Control-Allow-Methods":  tokenList,
@@ -282,12 +282,13 @@ func mediaType(disposition bool) func(string, *answer) string {
 	}
 }
 
-var jwsGrammar = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}\.[A-Za-z0-9_-]{1,1000}\.[A-Za-z0-9_-]{1,700}$`)
+var signatureGrammar = regexp.MustCompile(`^[A-Za-z0-9_-]{86}$`)
 
-// compactJWS is the compact form of a JSON Web Signature: three parts of
-// base64url. It means nothing to a browser.
-func compactJWS(v string, _ *answer) string {
-	if !jwsGrammar.MatchString(v) {
+// signature is the 64 bytes of an Ed25519 signature in base64url without
+// padding. It means nothing to a browser. The story tests send a real one of
+// nodes-control through.
+func signature(v string, _ *answer) string {
+	if !signatureGrammar.MatchString(v) {
 		return ""
 	}
 	return v

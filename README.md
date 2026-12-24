@@ -100,7 +100,8 @@ protocol name, the address and the public host (with `:8443`) have to be set.
   `X-Qits-Public-Prefix`. Client headers of these kinds are removed first, and so are `X-Qits-*` and
   names with `_`. The client's address is not passed on.
 - `Answer-Signature` is a service's signature over its answer, for clients that know its key and do not
-  want to trust this service, which ends the TLS. It passes when it is a compact JSON Web Signature.
+  want to trust this service, which ends the TLS. It passes when it is an Ed25519 signature in base64url: 86 characters.
+  `TestAnAnswerOfNodesControlArrivesWithItsSignature` sends a recorded answer of nodes-control through.
 - Response headers pass only from an allowlist, each written anew. `Strict-Transport-Security` and a
   `Content-Security-Policy` with `frame-ancestors 'none'` and `sandbox` are always added. So a page
   has no origin of its own: no cookies or storage in scripts, no popups.
@@ -159,7 +160,8 @@ that the host's table does not name takes nothing of the host's part.
 - **A small request body gets no place before it is whole**, or its first 8 KiB are here
   (`internal/proxy/smallbody.go`). So a few addresses that send a few bytes and then wait take no
   places. 256 bodies may be on their way at once, half of them reserved in equal parts for the hosts, 8
-  of one address on a host; one more gets 503.
+  of one address on a host; one more gets 503. So **32 addresses can fill these places**, and a small body of
+  somebody else then gets 503 until one is free. Whoever sends it has to be able to repeat it, as a machine that joins can.
 - **An upload that brings less than 8 KiB in 10 s, and is not at its end, gets 408.** So a client cannot
   send a little and wait for an answer before it sends the rest, and one below 820 bytes a second fails.
 - A request whose service has answered gives its place back, also when its body never ends. When all

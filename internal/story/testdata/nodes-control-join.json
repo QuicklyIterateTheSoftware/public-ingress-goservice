@@ -1,0 +1,11 @@
+{
+  "request": "{\"publicKey\":\"bGFwdG9wICAgICAgICAgICAgICAgICAgICAgICAgICA=\",\"signingKey\":\"FPH0N70mdteka00K0BY/WPlomUkATFlNFyuL8m+uvRk=\",\"token\":\"qits_node_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\"}",
+  "status": 200,
+  "headers": {
+    "Answer-Signature": "EYGSb8RhRAt-5XR2-JBcHbJ25a0Iy_M7vJ0nGWiQhDA8ksw5rKibENUlsQpr5bYtr362eLsc8T0zIKpNT3NTAw",
+    "Cache-Control": "no-store",
+    "Content-Type": "application/json"
+  },
+  "answer": "{\"version\":1,\"revision\":2,\"network\":{\"cidr\":\"100.97.0.0/24\",\"mtu\":1280},\"self\":{\"id\":\"0198c0de-0000-7000-8000-000000000001\",\"name\":\"laptop\",\"address\":\"100.97.0.1\",\"publicKey\":\"bGFwdG9wICAgICAgICAgICAgICAgICAgICAgICAgICA=\",\"role\":\"node\",\"endpoints\":[],\"allowedPorts\":[],\"memoryLimitMb\":128},\"peers\":[]}\n",
+  "key": "MStQhjcN9gZFt19DnzZt_GB601qY-lPiQ6noh8N85mQ"
+}
