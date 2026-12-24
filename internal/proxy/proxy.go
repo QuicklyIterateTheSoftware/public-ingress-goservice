@@ -454,6 +454,10 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix s
 			pr.Out.Header.Set("X-Forwarded-Host", h.authority(host))
 			pr.Out.Header.Set("X-Forwarded-Port", h.port())
 			pr.Out.Header.Set(PrefixHeader, prefix)
+			pr.Out.Header.Del(ClientHeader) // the client's own
+			if c := clientName(h.sources(pr.In.RemoteAddr), host, time.Now()); c != "" {
+				pr.Out.Header.Set(ClientHeader, c)
+			}
 			pr.Out.Header.Set("Forwarded", `for="_hidden";host="`+h.authority(host)+`";proto=https`)
 		},
 		Transport:     transport,
