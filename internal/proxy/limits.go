@@ -168,6 +168,7 @@ type place struct {
 	evicting bool // guarded by slots.mu
 	done     bool // the request ended; the place waits for its stream (guarded by slots.mu)
 	given    bool // the counts no longer hold it (guarded by slots.mu)
+	lingers  bool // its stream stays open for serviceCloses (guarded by slots.mu)
 }
 
 // errEvicted ends a stalled request to make room for another (see take).
@@ -499,6 +500,7 @@ type progress struct {
 	// the request body is sent (bodyDone, headers), or a read of the
 	// answer's body (onService, guarded by mu).
 	bodyDone  atomic.Bool
+	bodyWhole atomic.Bool // the client has sent all of it
 	headers   atomic.Bool
 	onService bool
 }
@@ -649,8 +651,16 @@ func (h *Handler) streamsFull(sess *routing.Session) {
 func (h *Handler) release(p *place, stream net.Conn) {
 	_ = stream.SetDeadline(time.Unix(1, 0))
 	_ = stream.Close()
+	h.slots.mu.Lock()
+	p.lingers = !p.prog.bodyWhole.Load()
+	h.slots.mu.Unlock()
 	h.give(p)
 }
+
+// serviceCloses is how long a service keeps the stream of a request that it
+// answered before the end of the body: net/http waits half a second before it
+// closes, so that the answer is not lost.
+const serviceCloses = 550 * time.Millisecond
 
 // backstop gives p back after the longest a request can run, whatever
 // happens to it: a request that never returns loses no place for good.
@@ -693,16 +703,35 @@ func (s *slots) giveLocked(p *place) bool {
 		delete(s.perPrincipal, p.sess.Principal)
 	}
 	s.perSource.add(p.sources, p.sess.Host, -1)
+	if !p.lingers {
+		s.giveScope(p)
+		return true
+	}
+	// The place is free for another address. This one has it until the
+	// stream ends too: else a few addresses with quick requests whose bodies
+	// never end would keep all streams of a session (twice its places) open.
+	time.AfterFunc(serviceCloses, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.giveScope(p)
+		s.broadcast()
+	})
+	return true
+}
 
-	if u := unit(p.sources); u != "" {
-		ks, kp := scopeKeys(p.sess, u)
-		for _, k := range []string{ks, kp} {
-			if s.perScope[k]--; s.perScope[k] <= 0 {
-				delete(s.perScope, k)
-			}
+// giveScope takes p out of what its address holds inside the session and the
+// application. The caller holds mu.
+func (s *slots) giveScope(p *place) {
+	u := unit(p.sources)
+	if u == "" {
+		return
+	}
+	ks, kp := scopeKeys(p.sess, u)
+	for _, k := range []string{ks, kp} {
+		if s.perScope[k]--; s.perScope[k] <= 0 {
+			delete(s.perScope, k)
 		}
 	}
-	return true
 }
 
 // errTooSlow ends a transfer slower than MinRate or past MaxDuration.
@@ -754,6 +783,10 @@ func (m *meter) moved(n int, took time.Duration) {
 }
 
 // meteredBody holds a request body's reads to the meter.
+//
+// The transport may still read the body after the service has answered, and
+// even after the handler has returned: then the response must not be touched
+// any more (over HTTP/2 that is a panic, which ends the process).
 type meteredBody struct {
 	ctx context.Context // when it ends, no read waits again
 	io.ReadCloser
@@ -761,46 +794,61 @@ type meteredBody struct {
 	m      *meter
 	prog   *progress
 	window time.Duration
+	http1  bool
 
 	mu     sync.Mutex
 	closed bool // the rest is not wanted
 	over   bool // the handler has returned
 }
 
-// Close ends a read that waits for the client. An HTTP/1.1 body's own Close
-// waits for that read, so a service that answered without reading all would
-// keep its place until the read's deadline. The body's rest is not wanted, so
-// the connection may end with it.
+// Close wants no more of the body. It does not close the body itself: over
+// HTTP/1.1 that waits for a read in progress, and then reads on to find the
+// next request, so a client that sends nothing more would keep its place. The
+// server closes the body after the handler.
 func (b *meteredBody) Close() error {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.closed = true
-	b.mu.Unlock()
-	b.setDeadline(time.Time{})
-	return b.ReadCloser.Close()
+	return nil
 }
 
-// end is called before the handler returns: the response must not be touched
-// after it, and the transport may still read or close the body then.
+// lingerTime is how long the server reads on after an answer that came before
+// the end of the body. Without it the connection would end with a reset, and
+// the client could lose the answer.
+const lingerTime = 500 * time.Millisecond
+
+// end is called when the handler returns.
 func (b *meteredBody) end() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.over = true
+	if b.http1 && !b.prog.bodyDone.Load() {
+		_ = b.rc.SetReadDeadline(time.Now().Add(lingerTime))
+	}
 }
 
-// setDeadline sets the read deadline d, or one in the past when nobody waits
-// for the body any more. After the body's end it does nothing: the server
-// reads ahead on the connection then, and a deadline there would end the
-// request.
-func (b *meteredBody) setDeadline(d time.Time) {
+// setDeadline sets the read deadline d, or one in the past when the request
+// has ended. It reports false when nobody wants the body any more.
+func (b *meteredBody) setDeadline(d time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.over || b.prog.bodyDone.Load() {
-		return
+	if b.over || b.closed {
+		return false
 	}
-	if b.closed || b.ctx.Err() != nil {
+	if b.ctx.Err() != nil {
 		d = time.Unix(1, 0)
 	}
 	_ = b.rc.SetReadDeadline(d)
+	return true
+}
+
+// clearDeadline takes the deadline of a read away.
+func (b *meteredBody) clearDeadline() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.over && b.ctx.Err() == nil {
+		_ = b.rc.SetReadDeadline(time.Time{})
+	}
 }
 
 func (b *meteredBody) Read(p []byte) (int, error) {
@@ -812,12 +860,15 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	b.setDeadline(d)
+	if !b.setDeadline(d) {
+		return 0, http.ErrBodyReadAfterClose
+	}
 	b.prog.begin(reading, now)
 	n, err := b.ReadCloser.Read(p)
 	b.prog.end(reading, time.Now(), n, b.window)
-	b.setDeadline(time.Time{})
+	b.clearDeadline()
 	if err != nil {
+		b.prog.bodyWhole.Store(errors.Is(err, io.EOF))
 		b.prog.bodyDone.Store(true)
 	}
 	b.m.moved(n, time.Since(now))
@@ -832,6 +883,17 @@ type meteredWriter struct {
 	m      *meter
 	prog   *progress
 	window time.Duration
+	http1  bool
+}
+
+// WriteHeader ends an HTTP/1.1 connection with an answer that comes before the
+// end of the request's body. Else the server would look for the end first,
+// and hold the answer back for a client that does not send it.
+func (w *meteredWriter) WriteHeader(code int) {
+	if w.http1 && code >= 200 && !w.prog.bodyWhole.Load() {
+		w.Header().Set("Connection", "close")
+	}
+	w.ResponseWriter.WriteHeader(code)
 }
 
 // armed sets the write deadline d unless the request has ended; the

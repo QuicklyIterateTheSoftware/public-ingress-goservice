@@ -163,8 +163,8 @@ that the host's table does not name takes nothing of the host's part.
 - **An upload that brings less than 8 KiB in 10 s, and is not at its end, gets 408.** So a client cannot
   send a little and wait for an answer before it sends the rest, and one below 820 bytes a second fails.
 - A request whose service has answered gives its place back, also when its body never ends. When all
-  streams of a session are in use, a request waits up to 2 s for one: a service closes the stream of such a
-  request half a second after its answer.
+  streams of a session are in use, a request waits up to 2 s for one. A service closes the stream of such a
+  request half a second after its answer, so for that time it still counts for its address, and only there.
 - Before the TLS handshake ends, the name is only what the client says. So handshakes (256) and
   waiting registrations (512) are shared by client address, not by project. A workload on the same
   node as a service can delay that service's registration.

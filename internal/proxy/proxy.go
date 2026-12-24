@@ -295,13 +295,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// long upload or event stream is not cut by it.
 	_ = rc.SetReadDeadline(time.Time{})
 	if whole {
+		pl.prog.bodyWhole.Store(true)
 		pl.prog.bodyDone.Store(true)
 	} else {
-		body := &meteredBody{ctx: ctx, ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}
+		body := &meteredBody{ctx: ctx, ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow(), http1: r.ProtoMajor == 1}
 		defer body.end()
 		r.Body = body
 	}
-	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, host, prefix, sess, stream, &pl.prog)
+	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow(), http1: r.ProtoMajor == 1}, r, host, prefix, sess, stream, &pl.prog)
 }
 
 // open opens a stream on sess. When the session's streams are all in use it
