@@ -104,6 +104,8 @@ protocol name, the address and the public host (with `:8443`) have to be set.
   day. The key is new with each start. So it is no identity, and two projects see different names for the
   same client. It is missing when the ingress cannot tell clients apart. A client's own header of this
   name is removed. The guard of `publicclaim` drops it unless the service lists it in `ExtraHeaders`.
+- `Answer-Signature` is a service's signature over its answer, for clients that know its key and do not
+  want to trust this service, which ends the TLS. It passes when it is a compact JSON Web Signature.
 - Response headers pass only from an allowlist, each written anew. `Strict-Transport-Security` and a
   `Content-Security-Policy` with `frame-ancestors 'none'` and `sandbox` are always added. So a page
   has no origin of its own: no cookies or storage in scripts, no popups.
@@ -159,11 +161,15 @@ that the host's table does not name takes nothing of the host's part.
   its /64. A /56 and a /48 may hold 16 requests on one host and 32 in all. So a page of one project
   that sends requests without end does not use up its visitor's allowance on another project's host.
   Of the requests that wait, one address holds at most a quarter on one host and half in all.
+- **A small request body gets no place before it is whole**, or its first 8 KiB are here
+  (`internal/proxy/smallbody.go`). So a few addresses that send a few bytes and then wait take no
+  places. It has 10 s, then 408. 1024 bodies may be on their way at once, 32 of one address; one more
+  gets 503. So a client cannot send less than 8 KiB and wait for an answer before it sends the rest.
 - Before the TLS handshake ends, the name is only what the client says. So handshakes (256) and
   waiting registrations (512) are shared by client address, not by project. A workload on the same
   node as a service can delay that service's registration.
 
-**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~259 MiB. The number of
+**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~267 MiB. The number of
 hosts does not change it. The deployment has `memory: 320m`. The service sets the Go heap's soft limit
 to 85 % of that and refuses to start when the worst case does not fit.
 

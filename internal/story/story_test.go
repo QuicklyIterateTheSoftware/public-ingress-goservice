@@ -1301,8 +1301,8 @@ func TestAStalledRequestBodyEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	// 1000 bytes promised, 10 sent, then nothing.
-	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: " + publicHost + "\r\nContent-Length: 1000\r\n\r\n0123456789"))
+	// 10000 bytes promised, 8 KiB sent, then nothing.
+	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: " + publicHost + "\r\nContent-Length: 10000\r\n\r\n" + strings.Repeat("x", 8<<10)))
 	select {
 	case err := <-failed:
 		if err == nil {
@@ -1443,7 +1443,7 @@ func TestATricklingRequestBodyEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: " + publicHost + "\r\nContent-Length: 100000\r\n\r\n"))
+	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: " + publicHost + "\r\nContent-Length: 100000\r\n\r\n" + strings.Repeat("x", 8<<10)))
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {

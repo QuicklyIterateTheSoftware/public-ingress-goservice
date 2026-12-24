@@ -69,8 +69,9 @@ type Handler struct {
 	// Limits bound what the forwarded requests hold (limits.go).
 	Limits
 
-	slots slots
-	rates addrRates
+	slots  slots
+	rates  addrRates
+	bodies bodyReads
 
 	rateMu   sync.Mutex
 	rateLast time.Time
@@ -189,6 +190,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Service-Worker") != "" && !strings.HasPrefix(p, prefix+"/") {
 		h.Stats.BadRequest()
 		http.Error(w, "403 a service worker script must lie below the claimed prefix", http.StatusForbidden)
+		return
+	}
+	if err := h.readSmall(w, r, unit(sources)); errors.Is(err, errReadingFull) {
+		h.Stats.Unavailable()
+		w.Header().Set("Retry-After", h.retryAfter())
+		http.Error(w, "503 too many requests at once", http.StatusServiceUnavailable)
+		return
+	} else if err != nil {
+		h.Stats.BadRequest()
+		http.Error(w, "408 the request body did not come in time", http.StatusRequestTimeout)
 		return
 	}
 	// A session whose connection just ended fails to open a stream; try the

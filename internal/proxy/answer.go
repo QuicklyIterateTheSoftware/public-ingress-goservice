@@ -47,6 +47,8 @@ var answerHeaders = map[string]func(v string, a *answer) string{
 	"Retry-After":      retryAfter,
 	"Allow":            tokenList,
 	"Www-Authenticate": bearerChallenge,
+	// A service's signature over its answer, for a client that knows its key.
+	"Answer-Signature": compactJWS,
 	// CORS, never with credentials (see corsOrigin).
 	"Access-Control-Allow-Origin":   corsOrigin,
 	"Access-Control-Allow-Methods":  tokenList,
@@ -278,6 +280,17 @@ func mediaType(disposition bool) func(string, *answer) string {
 		}
 		return mime.FormatMediaType(t, params)
 	}
+}
+
+var jwsGrammar = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}\.[A-Za-z0-9_-]{1,1000}\.[A-Za-z0-9_-]{1,700}$`)
+
+// compactJWS is the compact form of a JSON Web Signature: three parts of
+// base64url. It means nothing to a browser.
+func compactJWS(v string, _ *answer) string {
+	if !jwsGrammar.MatchString(v) {
+		return ""
+	}
+	return v
 }
 
 func number(v string, _ *answer) string {

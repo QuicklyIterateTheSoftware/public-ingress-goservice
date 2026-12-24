@@ -49,7 +49,7 @@ update_order: stop-first
 stop_grace_period: 15s
 
 # MEMORY: every limit that a client can fill is capped, and the worst case of all of them together
-# is ~259 MiB (internal/config Budget). The number of projects does not change it: they share each
+# is ~267 MiB (internal/config Budget). The number of projects does not change it: they share each
 # limit. 320m holds it, with the Go heap's soft limit at 85 % (272 MiB), derived at start from the
 # cgroup. The service refuses to start if its limits do not fit the container.
 memory: 320m

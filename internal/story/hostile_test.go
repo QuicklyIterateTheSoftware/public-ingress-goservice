@@ -327,6 +327,7 @@ func (e *env) trickle(t *testing.T, path string) {
 	t.Cleanup(func() { _ = conn.Close() })
 	go func() {
 		fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: "+publicHost+"\r\nContent-Length: 100000000\r\n\r\n", path)
+		_, _ = conn.Write(make([]byte, 8<<10)) // a smaller body gets no place before it is whole
 		chunk := make([]byte, 1200)
 		for range 120 {
 			if _, err := conn.Write(chunk); err != nil {
@@ -568,11 +569,11 @@ func TestAStalledUploadWithATricklingAnswerIsEnded(t *testing.T) {
 			}
 		}
 	}))
-	// HTTP/2, so the answer flows while the upload stalls: a little body,
-	// then nothing.
+	// HTTP/2, so the answer flows while the upload stalls: the part of the
+	// body that gets it a place, then nothing.
 	body, feed := io.Pipe()
 	defer feed.Close()
-	go func() { _, _ = feed.Write([]byte("abc")) }()
+	go func() { _, _ = feed.Write(make([]byte, 8<<10)) }()
 	req, _ := http.NewRequest(http.MethodPost, e.publicURL+"/githost/public/up", body)
 	var got atomic.Int64
 	go func() {

@@ -435,6 +435,7 @@ const (
 	costLeftOpen     = 256 << 10
 	costHeld         = 64 << 10
 	costBase         = 24 << 20
+	costSmallBodies  = 8 << 20 // 1024 bodies of 8 KiB, read before a request takes a place (proxy)
 	costRates        = 8 << 20 // the per-address request rates: 30 000 buckets of about 260 bytes (proxy)
 	MemoryLimitShare = 85      // percent of the container's memory for the Go heap's soft limit
 )
@@ -453,10 +454,11 @@ const (
 //	 64 held        ×  64 KiB    4 MiB
 //	base                        24 MiB
 //	request rates                8 MiB
-//	total                      ~259 MiB
+//	small bodies                 8 MiB
+//	total                      ~267 MiB
 //
 // The soft limit is 85 % of the container's memory: 272 MiB of the 320 MiB
-// the deployment declares, so the worst case leaves 13 MiB for the
+// the deployment declares, so the worst case leaves 5 MiB for the
 // collector inside the limit and 48 MiB outside it.
 //
 // The number of hosts does not change it: they share each limit (package
@@ -464,7 +466,7 @@ const (
 func (c Config) Budget() int64 {
 	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending + int64(max(c.MaxPending/2, 1))*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +
-		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen+costHeld) + costBase + costRates
+		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen+costHeld) + costBase + costRates + costSmallBodies
 }
 
 // Fits refuses limits whose worst case does not fit the soft memory limit

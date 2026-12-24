@@ -54,6 +54,9 @@ type Limits struct {
 	// BodyTimeout is the longest one read of a request body or one write of
 	// a response may wait (default 30 s).
 	BodyTimeout time.Duration
+	// SmallBodyTime is how long the first 8 KiB of a request body may take
+	// (default 10 s); then 408. The request has no place yet (smallbody.go).
+	SmallBodyTime time.Duration
 	// MinRate is the slowest a client may send a request body or read a
 	// response, in bytes per second, counted over the time a transfer waits
 	// for the client (default 1024). A client may fall behind it by at most
