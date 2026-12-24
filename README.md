@@ -99,11 +99,6 @@ protocol name, the address and the public host (with `:8443`) have to be set.
   `X-Forwarded-Proto: https`, `Forwarded: for="_hidden";host="<host>:8443";proto=https` and
   `X-Qits-Public-Prefix`. Client headers of these kinds are removed first, and so are `X-Qits-*` and
   names with `_`. The client's address is not passed on.
-- `Public-Ingress-Client` names the client without its address, for a service that has to limit what
-  one client takes: a keyed hash of the address (an IPv6 one counts by its /56), the host and the UTC
-  day. The key is new with each start. So it is no identity, and two projects see different names for the
-  same client. It is missing when the ingress cannot tell clients apart. A client's own header of this
-  name is removed. The guard of `publicclaim` drops it unless the service lists it in `ExtraHeaders`.
 - `Answer-Signature` is a service's signature over its answer, for clients that know its key and do not
   want to trust this service, which ends the TLS. It passes when it is a compact JSON Web Signature.
 - Response headers pass only from an allowlist, each written anew. `Strict-Transport-Security` and a
