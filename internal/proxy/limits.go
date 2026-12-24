@@ -784,9 +784,11 @@ func (m *meter) moved(n int, took time.Duration) {
 
 // meteredBody holds a request body's reads to the meter.
 //
-// The transport may still read the body after the service has answered, and
-// even after the handler has returned: then the response must not be touched
-// any more (over HTTP/2 that is a panic, which ends the process).
+// A service may answer before it has read the whole body. Then the handler
+// returns while the transport's goroutine still reads here, and from then on
+// nothing may touch the response: over HTTP/2 that is a nil pointer in a
+// goroutine nobody recovers, which ends the process, and over HTTP/1.1 it
+// changes the deadline of the connection's next request.
 type meteredBody struct {
 	ctx context.Context // when it ends, no read waits again
 	io.ReadCloser
@@ -796,9 +798,9 @@ type meteredBody struct {
 	window time.Duration
 	http1  bool
 
-	mu     sync.Mutex
-	closed bool // the rest is not wanted
-	over   bool // the handler has returned
+	mu       sync.Mutex
+	closed   bool // the rest is not wanted
+	returned bool // the handler has
 }
 
 // Close wants no more of the body. It does not close the body itself: over
@@ -821,7 +823,7 @@ const lingerTime = 500 * time.Millisecond
 func (b *meteredBody) end() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.over = true
+	b.returned = true
 	if b.http1 && !b.prog.bodyDone.Load() {
 		_ = b.rc.SetReadDeadline(time.Now().Add(lingerTime))
 	}
@@ -832,7 +834,7 @@ func (b *meteredBody) end() {
 func (b *meteredBody) setDeadline(d time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.over || b.closed {
+	if b.returned || b.closed {
 		return false
 	}
 	if b.ctx.Err() != nil {
@@ -846,7 +848,7 @@ func (b *meteredBody) setDeadline(d time.Time) bool {
 func (b *meteredBody) clearDeadline() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.over && b.ctx.Err() == nil {
+	if !b.returned && b.ctx.Err() == nil {
 		_ = b.rc.SetReadDeadline(time.Time{})
 	}
 }
