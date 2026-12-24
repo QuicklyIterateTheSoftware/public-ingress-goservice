@@ -761,6 +761,46 @@ type meteredBody struct {
 	m      *meter
 	prog   *progress
 	window time.Duration
+
+	mu     sync.Mutex
+	closed bool // the rest is not wanted
+	over   bool // the handler has returned
+}
+
+// Close ends a read that waits for the client. An HTTP/1.1 body's own Close
+// waits for that read, so a service that answered without reading all would
+// keep its place until the read's deadline. The body's rest is not wanted, so
+// the connection may end with it.
+func (b *meteredBody) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
+	b.setDeadline(time.Time{})
+	return b.ReadCloser.Close()
+}
+
+// end is called before the handler returns: the response must not be touched
+// after it, and the transport may still read or close the body then.
+func (b *meteredBody) end() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.over = true
+}
+
+// setDeadline sets the read deadline d, or one in the past when nobody waits
+// for the body any more. After the body's end it does nothing: the server
+// reads ahead on the connection then, and a deadline there would end the
+// request.
+func (b *meteredBody) setDeadline(d time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.over || b.prog.bodyDone.Load() {
+		return
+	}
+	if b.closed || b.ctx.Err() != nil {
+		d = time.Unix(1, 0)
+	}
+	_ = b.rc.SetReadDeadline(d)
 }
 
 func (b *meteredBody) Read(p []byte) (int, error) {
@@ -772,14 +812,14 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	_ = b.rc.SetReadDeadline(d)
+	b.setDeadline(d)
 	b.prog.begin(reading, now)
 	n, err := b.ReadCloser.Read(p)
 	b.prog.end(reading, time.Now(), n, b.window)
+	b.setDeadline(time.Time{})
 	if err != nil {
 		b.prog.bodyDone.Store(true)
 	}
-	_ = b.rc.SetReadDeadline(time.Time{})
 	b.m.moved(n, time.Since(now))
 	return n, err
 }

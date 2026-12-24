@@ -163,14 +163,19 @@ that the host's table does not name takes nothing of the host's part.
   Of the requests that wait, one address holds at most a quarter on one host and half in all.
 - **A small request body gets no place before it is whole**, or its first 8 KiB are here
   (`internal/proxy/smallbody.go`). So a few addresses that send a few bytes and then wait take no
-  places. It has 10 s, then 408. 1024 bodies may be on their way at once, 32 of one address; one more
-  gets 503. So a client cannot send less than 8 KiB and wait for an answer before it sends the rest.
+  places. 256 bodies may be on their way at once, half of them reserved in equal parts for the hosts, 8
+  of one address on a host; one more gets 503.
+- **An upload that brings less than 8 KiB in 10 s, and is not at its end, gets 408.** So a client cannot
+  send a little and wait for an answer before it sends the rest, and one below 820 bytes a second fails.
+- A request whose service has answered gives its place back, also when its body never ends. When all
+  streams of a session are in use, a request waits up to 2 s for one: a service closes the stream of such a
+  request half a second after its answer.
 - Before the TLS handshake ends, the name is only what the client says. So handshakes (256) and
   waiting registrations (512) are shared by client address, not by project. A workload on the same
   node as a service can delay that service's registration.
 
-**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~267 MiB. The number of
-hosts does not change it. The deployment has `memory: 320m`. The service sets the Go heap's soft limit
+**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~271 MiB. The number of
+hosts does not change it. The deployment has `memory: 336m`. The service sets the Go heap's soft limit
 to 85 % of that and refuses to start when the worst case does not fit.
 
 ## No connection out

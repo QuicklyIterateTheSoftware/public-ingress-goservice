@@ -22,21 +22,34 @@ func TestSlowSmallBodiesHoldNoPlace(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	mustClaim(t, c, "/join", "/nodes/api/agent")
+	slowBodies(t, e, 24, 1, false, func(k int) (string, string) {
+		if k%2 == 0 {
+			return http.MethodPut, "/nodes/api/agent/report"
+		}
+		return http.MethodPost, "/join"
+	})
+	othersAreServed(t, e)
+}
+
+// slowBodies sends requests from four addresses, atOnce of each all the time, that begin a body with size bytes and
+// then wait.
+func slowBodies(t *testing.T, e *env, atOnce, size int, h2 bool, call func(k int) (method, path string)) {
 	for a := range 4 {
 		client := fromClient(e, fmt.Sprintf("127.0.0.%d", 10+a))
-		for k := range 24 {
-			method, path := http.MethodPost, "/join"
-			if k%2 == 0 {
-				method, path = http.MethodPut, "/nodes/api/agent/report"
-			}
+		client.Transport.(*http.Transport).ForceAttemptHTTP2 = h2
+		for k := range atOnce {
+			method, path := call(k)
 			go func() {
 				for t.Context().Err() == nil {
 					ctx, stop := context.WithTimeout(t.Context(), 9*time.Second)
 					pr, pw := io.Pipe()
-					go func() { _, _ = pw.Write([]byte("{")); <-ctx.Done(); _ = pw.CloseWithError(ctx.Err()) }()
+					go func() { _, _ = pw.Write(make([]byte, size)); <-ctx.Done(); _ = pw.CloseWithError(ctx.Err()) }()
 					r, _ := http.NewRequestWithContext(ctx, method, e.publicURL+path, pr)
 					if res, err := client.Do(r); err == nil {
 						_ = res.Body.Close()
+					}
+					if !h2 {
+						<-ctx.Done() // the connection stays open
 					}
 					stop()
 				}
@@ -44,13 +57,61 @@ func TestSlowSmallBodiesHoldNoPlace(t *testing.T) {
 		}
 	}
 	time.Sleep(2 * time.Second)
+}
+
+func othersAreServed(t *testing.T, e *env) {
+	t.Helper()
 	got := map[int]int{}
-	for i := range 20 {
+	for i := range 24 {
 		time.Sleep(500 * time.Millisecond)
 		got[e.getFrom(fmt.Sprintf("127.0.0.%d", 100+i), "/nodes/api/agent/peers")]++
 	}
-	if got[http.StatusNoContent] != 20 {
+	if got[http.StatusNoContent] != 24 {
 		t.Errorf("the others got %v", got)
+	}
+}
+
+// A body that is large enough for a place and then waits gives it back once the service has answered: with HTTP/1.1,
+// where closing the body waits for a read of it, and with HTTP/2, where the next requests come so fast that the
+// session's streams are all in use.
+func TestAnAnsweredRequestGivesItsPlaceBack(t *testing.T) {
+	t.Parallel()
+	for name, h2 := range map[string]bool{"HTTP/1.1": false, "HTTP/2": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := start(t, options{maxRequests: 64, claims: []claims.Endpoint{{Principal: onboarding, Path: "/join"}, {Principal: onboarding, Path: "/nodes/api/agent"}}})
+			c := e.dial(t, "qits-onboarding-service")
+			c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(io.LimitReader(r.Body, 4097))
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			mustClaim(t, c, "/join", "/nodes/api/agent")
+			slowBodies(t, e, 12, 9000, h2, func(int) (string, string) { return http.MethodPost, "/join" })
+			othersAreServed(t, e)
+		})
+	}
+}
+
+// A connection goes on after a request whose service did not wait for the end of the body.
+func TestAnEarlyAnswerArrives(t *testing.T) {
+	t.Parallel()
+	e := start(t, options{})
+	c := e.dial(t, "qits-githost-goservice")
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }))
+	mustClaim(t, c, "/githost/public")
+	for address, h2 := range map[string]bool{"127.0.0.8": false, "127.0.0.9": true} {
+		client := fromClient(e, address)
+		client.Transport.(*http.Transport).ForceAttemptHTTP2 = h2
+		for i := range 60 { // up to 17 701 bytes, and below the rate of one address
+			res, err := client.Post(e.publicURL+"/githost/public/x", "text/plain", strings.NewReader(strings.Repeat("x", 1+i*300)))
+			if err != nil {
+				t.Fatalf("HTTP/2 %v, %d bytes: %v", h2, 1+i*300, err)
+			}
+			_ = res.Body.Close()
+			if res.StatusCode != http.StatusForbidden {
+				t.Fatalf("HTTP/2 %v, %d bytes: %d", h2, 1+i*300, res.StatusCode)
+			}
+		}
 	}
 }
 
@@ -78,7 +139,7 @@ func TestBodiesArriveWhole(t *testing.T) {
 			out, _ := io.ReadAll(res.Body)
 			_ = res.Body.Close()
 			length := size
-			if !known && size >= 8<<10 {
+			if !known && size >= 8<<10 { // it is not all here when the service gets it
 				length = -1
 			}
 			if want := fmt.Sprint(size, size, length, nil); string(out) != want {

@@ -69,9 +69,12 @@ type Handler struct {
 	// Limits bound what the forwarded requests hold (limits.go).
 	Limits
 
-	slots  slots
-	rates  addrRates
-	bodies bodyReads
+	slots    slots
+	rates    addrRates
+	bodiesMu sync.Mutex
+	bodies   *fair.Pool
+	// bodiesFrom counts them per address (smallbody.go).
+	bodiesFrom addrCounts
 
 	rateMu   sync.Mutex
 	rateLast time.Time
@@ -192,7 +195,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "403 a service worker script must lie below the claimed prefix", http.StatusForbidden)
 		return
 	}
-	if err := h.readSmall(w, r, unit(sources)); errors.Is(err, errReadingFull) {
+	whole, err := h.readSmall(w, r, host, sources)
+	if errors.Is(err, errReadingFull) {
 		h.Stats.Unavailable()
 		w.Header().Set("Retry-After", h.retryAfter())
 		http.Error(w, "503 too many requests at once", http.StatusServiceUnavailable)
@@ -216,7 +220,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		var err error
-		if stream, err = sess.Open(); err == nil {
+		if stream, err = h.open(ctx, sess); err == nil {
 			break
 		}
 		h.give(pl)
@@ -290,12 +294,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// forwarded one is bound by MaxDuration and the meters instead, so a
 	// long upload or event stream is not cut by it.
 	_ = rc.SetReadDeadline(time.Time{})
-	if r.Body == nil || r.Body == http.NoBody {
+	if whole {
 		pl.prog.bodyDone.Store(true)
 	} else {
-		r.Body = &meteredBody{ctx: ctx, ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}
+		body := &meteredBody{ctx: ctx, ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}
+		defer body.end()
+		r.Body = body
 	}
 	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, host, prefix, sess, stream, &pl.prog)
+}
+
+// open opens a stream on sess. When the session's streams are all in use it
+// waits for one, as long as a request waits for a place, and keeps its place
+// meanwhile. A stream stays for a while after its request: a service that
+// answers before it has read the whole body closes it half a second later
+// (net/http, so that the answer is not lost). Quick requests of a few
+// addresses would otherwise make everybody's fail in that time.
+func (h *Handler) open(ctx context.Context, sess *routing.Session) (net.Conn, error) {
+	end := time.Now().Add(orDefault(h.QueueWait, 2*time.Second))
+	for {
+		stream, err := sess.Open()
+		if !errors.Is(err, routing.ErrStreamsFull) || time.Now().After(end) {
+			return stream, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func (h *Handler) retryAfter() string {

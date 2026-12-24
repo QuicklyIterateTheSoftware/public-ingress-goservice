@@ -5,8 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"sync"
 	"time"
+
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 )
 
 // A request takes a place only when its body, if it is small, is here. An
@@ -22,39 +23,33 @@ const (
 	// below what MinRate asks of a body.
 	smallBodyTime = 10 * time.Second
 	// maxReading caps the bodies read at once, maxReadingPerAddress those
-	// of one address: 8 MiB in all (config.Budget counts them).
-	maxReading           = 1024
-	maxReadingPerAddress = 32
+	// of one address on one host. Half of them is reserved for the hosts
+	// (package fair). Each costs a stream, its goroutine and what came of
+	// it, 48 KiB (config.Budget counts them).
+	maxReading           = 256
+	maxReadingPerAddress = 8
 )
 
-// bodyReads counts the small bodies being read, per address.
-type bodyReads struct {
-	mu   sync.Mutex
-	all  int
-	from map[string]int
-}
-
-func (c *bodyReads) begin(address string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.all >= maxReading || address != "" && c.from[address] >= maxReadingPerAddress {
+// beginBody takes one of the bodies read at once, or reports false.
+func (h *Handler) beginBody(host string, sources []string) bool {
+	h.bodiesMu.Lock()
+	defer h.bodiesMu.Unlock()
+	if h.bodies == nil {
+		h.bodies, h.bodiesFrom = fair.New(maxReading, h.hosts()), addrCounts{}
+	}
+	if !h.bodies.Room(host) || !h.bodiesFrom.room(sources, host, runningCaps(maxReadingPerAddress, maxReading)) {
 		return false
 	}
-	if c.from == nil {
-		c.from = map[string]int{}
-	}
-	c.all++
-	c.from[address]++
+	h.bodies.Take(host, 1)
+	h.bodiesFrom.add(sources, host, 1)
 	return true
 }
 
-func (c *bodyReads) end(address string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.all--
-	if c.from[address]--; c.from[address] == 0 {
-		delete(c.from, address)
-	}
+func (h *Handler) endBody(host string, sources []string) {
+	h.bodiesMu.Lock()
+	defer h.bodiesMu.Unlock()
+	h.bodies.Give(host)
+	h.bodiesFrom.add(sources, host, -1)
 }
 
 var (
@@ -63,32 +58,44 @@ var (
 )
 
 // readSmall reads the body of r when it is small, and the first part of a
-// larger one, and puts what it read back in front of the rest.
-func (h *Handler) readSmall(w http.ResponseWriter, r *http.Request, address string) error {
+// larger one, and puts what it read back in front of the rest. whole tells
+// that nothing more comes from the client.
+func (h *Handler) readSmall(w http.ResponseWriter, r *http.Request, host string, sources []string) (whole bool, err error) {
 	if r.Body == nil || r.Body == http.NoBody {
-		return nil
+		return true, nil
 	}
-	if !h.bodies.begin(address) {
-		return errReadingFull
+	if !h.beginBody(host, sources) {
+		return false, errReadingFull
 	}
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(orDefault(h.SmallBodyTime, smallBodyTime)))
-	var got bytes.Buffer
-	n, err := io.Copy(&got, io.LimitReader(r.Body, smallBody))
-	h.bodies.end(address)
-	if err != nil {
-		return errBodySlow
+	size := int64(smallBody)
+	if r.ContentLength >= 0 {
+		size = min(size, r.ContentLength)
+	}
+	got, n := make([]byte, size), 0
+	whole = r.ContentLength >= 0 && r.ContentLength <= smallBody
+	for n < len(got) && err == nil {
+		var m int
+		m, err = r.Body.Read(got[n:])
+		n += m
+	}
+	h.endBody(host, sources)
+	if errors.Is(err, io.EOF) {
+		whole = true
+	} else if err != nil {
+		return false, errBodySlow
 	}
 	_ = rc.SetReadDeadline(time.Time{})
-	switch {
-	case n == smallBody: // there can be more
-		r.Body = prefixed{io.MultiReader(&got, r.Body), r.Body}
+	switch front := bytes.NewReader(got[:n]); {
+	case !whole:
+		r.Body = prefixed{io.MultiReader(front, r.Body), r.Body}
 	case n == 0:
 		r.Body, r.ContentLength = http.NoBody, 0
 	default:
-		r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(&got), n, nil
+		r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(front), int64(n), nil
 	}
-	return nil
+	return whole, nil
 }
 
 type prefixed struct {

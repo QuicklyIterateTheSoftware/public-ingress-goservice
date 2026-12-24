@@ -49,10 +49,10 @@ update_order: stop-first
 stop_grace_period: 15s
 
 # MEMORY: every limit that a client can fill is capped, and the worst case of all of them together
-# is ~267 MiB (internal/config Budget). The number of projects does not change it: they share each
-# limit. 320m holds it, with the Go heap's soft limit at 85 % (272 MiB), derived at start from the
+# is ~271 MiB (internal/config Budget). The number of projects does not change it: they share each
+# limit. 336m holds it, with the Go heap's soft limit at 85 % (285 MiB), derived at start from the
 # cgroup. The service refuses to start if its limits do not fit the container.
-memory: 320m
+memory: 336m
 
 # ITS OWN CERTIFICATE, for *.public.<domain> only, never the platform's shared wildcard key. The
 # deployer hands it over as swarm secrets (QITS_TLS_CERT_FILE, QITS_TLS_KEY_FILE). A swarm secret

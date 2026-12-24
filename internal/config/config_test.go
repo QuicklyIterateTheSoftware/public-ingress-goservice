@@ -166,7 +166,7 @@ func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Fits(320 << 20); err != nil {
+	if err := c.Fits(336 << 20); err != nil {
 		t.Fatal(err)
 	}
 	// The second review's bounds (session control window, streams a
@@ -178,16 +178,16 @@ func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "\nmemory: 320m\n") {
-		t.Fatal("deployments.yml does not declare memory: 320m")
+	if !strings.Contains(string(raw), "\nmemory: 336m\n") {
+		t.Fatal("deployments.yml does not declare memory: 336m")
 	}
 	t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "1024")
 	t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "1024")
 	if c, err = Load(); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Fits(320 << 20); err == nil {
-		t.Fatalf("a worst case of %d MiB fits 320 MiB", c.Budget()>>20)
+	if err := c.Fits(336 << 20); err == nil {
+		t.Fatalf("a worst case of %d MiB fits 336 MiB", c.Budget()>>20)
 	}
 }
 
