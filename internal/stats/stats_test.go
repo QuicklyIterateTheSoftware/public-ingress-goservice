@@ -37,6 +37,17 @@ func TestTheSummaryLineCarriesTheCountsAndResets(t *testing.T) {
 	if next := s.Take(); len(next.Served) != 0 || next.NotFound != 0 || next.Unavailable != 0 {
 		t.Fatalf("not reset: %+v", next)
 	}
+	// The totals go on over the summaries.
+	s.Served("/a")
+	if total := s.Total("/a"); total.Requests != 3 || time.Since(total.Last) > time.Minute {
+		t.Fatalf("the total after a summary: %+v", total)
+	}
+	if total := s.Total("/c"); total != (Total{}) {
+		t.Fatalf("the total of a prefix never served: %+v", total)
+	}
 	var none *Stats
 	none.Served("/a") // a nil Stats counts nothing and does not panic
+	if none.Total("/a") != (Total{}) {
+		t.Fatal("a nil Stats has a total")
+	}
 }

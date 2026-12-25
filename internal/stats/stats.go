@@ -11,11 +11,12 @@ import (
 	"time"
 )
 
-// Stats are the counters since the last summary. A nil *Stats counts
-// nothing.
+// Stats are the counters since the last summary, and the totals. A nil *Stats
+// counts nothing.
 type Stats struct {
 	mu            sync.Mutex
 	served        map[string]int64
+	totals        map[string]Total // never reset, unlike all the others
 	notFound      int64
 	unavailable   int64
 	badRequest    int64
@@ -45,13 +46,31 @@ func (s *Stats) add(f func()) {
 	f()
 }
 
-// Served counts a public request forwarded on prefix.
+// Total is what was forwarded on one prefix since the start, and when last.
+type Total struct {
+	Requests int64
+	Last     time.Time
+}
+
+// Total returns the total of prefix, as Served names it.
+func (s *Stats) Total(prefix string) (t Total) {
+	s.add(func() { t = s.totals[prefix] })
+	return t
+}
+
+// Served counts a public request forwarded on prefix: a host and a routed
+// path of it, never the path of the request. Only a path of the endpoint
+// table is routed, so the table bounds both maps.
 func (s *Stats) Served(prefix string) {
 	s.add(func() {
 		if s.served == nil {
 			s.served = map[string]int64{}
 		}
 		s.served[prefix]++
+		if s.totals == nil {
+			s.totals = map[string]Total{}
+		}
+		s.totals[prefix] = Total{Requests: s.totals[prefix].Requests + 1, Last: time.Now()}
 	})
 }
 
@@ -139,7 +158,8 @@ type Summary struct {
 	HandshakesWrongName, Misdirected                         int64
 }
 
-// Take returns the counts and starts the next interval at zero.
+// Take returns the counts and starts the next interval at zero. The totals
+// stay.
 func (s *Stats) Take() Summary {
 	s.mu.Lock()
 	defer s.mu.Unlock()

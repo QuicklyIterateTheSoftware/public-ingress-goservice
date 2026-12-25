@@ -101,6 +101,7 @@ func run(log *slog.Logger) error {
 	}
 	go certs.Run(ctx.Done())
 
+	started, counts := time.Now(), &stats.Stats{}
 	registry := routing.NewRegistry()
 	registry.SetTable(1, cfg.Table.Granted)
 	hosts := cfg.Table.Names()
@@ -108,7 +109,8 @@ func run(log *slog.Logger) error {
 		FirstClaimTimeout: cfg.FirstClaimTimeout, MaxSessions: cfg.MaxSessions,
 		MaxSessionsPerPrincipal: cfg.MaxSessionsPerPrincipal,
 		MaxStreams:              2 * cfg.MaxRequests, MaxStreamsPerSession: 2 * cfg.MaxRequestsPerSession,
-		MaxStreamsPerPrincipal: 2 * cfg.MaxRequestsPerPrincipal}
+		MaxStreamsPerPrincipal: 2 * cfg.MaxRequestsPerPrincipal,
+		StatusPrincipal:        cfg.StatusPrincipal, Stats: counts, Started: started}
 	log.Info("the endpoint table handed over at deploy", "version", cfg.Table.Version, "hosts", hosts,
 		"requestsReservedPerHost", fair.Guarantee(cfg.MaxRequests, len(hosts)))
 	if len(hosts) > cfg.MaxRequests {
@@ -119,7 +121,6 @@ func run(log *slog.Logger) error {
 		log.Warn("the certificate does not cover a host of the endpoint table: its clients refuse the connection", "host", h)
 	}
 
-	counts := &stats.Stats{}
 	go counts.Run(ctx, log, cfg.SummaryInterval)
 
 	var probes health.Registry
@@ -131,7 +132,7 @@ func run(log *slog.Logger) error {
 		Registry:   registry,
 		Table:      func() *claims.Table { return cfg.Table },
 		PublicPort: cfg.PublicPort,
-		Started:    time.Now(),
+		Started:    started,
 		HoldWindow: cfg.HoldWindow,
 		HoldMax:    cfg.HoldMax,
 		MaxHeld:    cfg.MaxRequests,

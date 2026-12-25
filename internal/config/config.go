@@ -146,6 +146,10 @@ type Config struct {
 	// TaskID names this task in `claimed` (QITS_PUBLIC_TASK_ID, default the
 	// host name, which swarm sets to the container id).
 	TaskID string
+	// StatusPrincipal is the one application that may read the status over
+	// the registration protocol (QITS_PUBLIC_STATUS_PRINCIPAL, default
+	// application:qits-deployments-goservice).
+	StatusPrincipal string
 }
 
 // The defaults of the certificate files, as `tls: wildcard` names them.
@@ -300,6 +304,10 @@ func Load() (Config, error) {
 	if c.TaskID == "" {
 		c.TaskID, _ = os.Hostname()
 	}
+	c.StatusPrincipal = get("QITS_PUBLIC_STATUS_PRINCIPAL", "application:qits-deployments-goservice")
+	if !claims.ValidPrincipal(c.StatusPrincipal) {
+		return c, fmt.Errorf("QITS_PUBLIC_STATUS_PRINCIPAL: %q is no application principal (application:<name>)", c.StatusPrincipal)
+	}
 	return c, nil
 }
 
@@ -422,6 +430,9 @@ func positiveAtMost(name string, def, max int) (int, error) {
 //   - a small body that is read before its request has a place (proxy,
 //     smallbody.go), beyond its connection: 8 KiB of it, the HTTP/2 stream
 //     and the goroutine; 256 at once measured 42 KiB each, 48 KiB;
+//   - the answer to op status (register, status.go), made for one session at a
+//     time: 1 MiB measured for 3200 endpoints, more than the 128 KiB of one
+//     environment variable can declare, 2 MiB;
 //   - the process itself: runtime, code, endpoint table, certificates, 24 MiB.
 //
 // ClientMaxRequestsPerSession is the most forwarded requests per session
@@ -440,6 +451,7 @@ const (
 	costBase         = 24 << 20
 	costSmallBody    = 48 << 10 // see proxy, smallbody.go
 	smallBodies      = 256
+	costStatus       = 2 << 20
 	costRates        = 8 << 20 // the per-address request rates: 30 000 buckets of about 260 bytes (proxy)
 	MemoryLimitShare = 85      // percent of the container's memory for the Go heap's soft limit
 )
@@ -459,10 +471,11 @@ const (
 //	base                        24 MiB
 //	request rates                8 MiB
 //	256 bodies      ×  48 KiB   12 MiB
-//	total                      ~271 MiB
+//	one status                   2 MiB
+//	total                      ~273 MiB
 //
 // The soft limit is 85 % of the container's memory: 285 MiB of the 336 MiB
-// the deployment declares, so the worst case leaves 14 MiB for the
+// the deployment declares, so the worst case leaves 12 MiB for the
 // collector inside the limit and 50 MiB outside it.
 //
 // The number of hosts does not change it: they share each limit (package
@@ -470,7 +483,7 @@ const (
 func (c Config) Budget() int64 {
 	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending + int64(max(c.MaxPending/2, 1))*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +
-		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen+costHeld) + costBase + costRates + smallBodies*costSmallBody
+		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen+costHeld) + costBase + costRates + smallBodies*costSmallBody + costStatus
 }
 
 // Fits refuses limits whose worst case does not fit the soft memory limit

@@ -87,6 +87,23 @@ and keeps one session.
   should dial again.
 - A session with no granted claim ends after 10 s, and no session outlives its certificate.
 
+**Status.** One application, `QITS_PUBLIC_STATUS_PRINCIPAL`, may send `{"op":"status"}` on the first stream,
+on any host of the table. It needs no path there and claims nothing. The answer is one line:
+
+```json
+{"op":"status","status":{"startedAt":"2026-12-25T08:00:00Z","now":"2026-12-25T09:00:00Z","paths":[
+  {"host":"nodes.public.example.org","path":"/join","principal":"application:nodes-control","live":true,
+   "liveSince":"2026-12-25T08:00:03Z","sessions":2,"requests":123,"lastRequestAt":"2026-12-25T08:59:58Z"}]}}
+```
+
+- It has every endpoint of the table, sorted by host and path, and nothing that a client sent.
+- `liveSince` stays the same when one session takes over from another. It starts again after a gap. The
+  field is missing while no session is there, and `lastRequestAt` until the first request.
+- `requests` counts what was forwarded since `startedAt`.
+- One answer per session. A client that does not read it within 5 s loses the session (`status-unread`). The
+  session ends after 10 s in any case, unless it holds a claim. A session that only read the status is not logged.
+- From any other application `status` is an unknown op: ignored, and ten of them end the session.
+
 The client is `publicclaim` of qits-integrations-golib. Its defaults are those of qits-public: the
 protocol name, the address and the public host (with `:8443`) have to be set.
 
@@ -171,7 +188,7 @@ that the host's table does not name takes nothing of the host's part.
   waiting registrations (512) are shared by client address, not by project. A workload on the same
   node as a service can delay that service's registration.
 
-**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~271 MiB. The number of
+**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~273 MiB. The number of
 hosts does not change it. The deployment has `memory: 336m`. The service sets the Go heap's soft limit
 to 85 % of that and refuses to start when the worst case does not fit.
 
@@ -220,6 +237,7 @@ names start with `QITS_PUBLIC_`, as in qits-public.
 | `QITS_PUBLIC_DRAIN_TIMEOUT` | `10s` | How long running requests may finish at the stop. |
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold after a start. |
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task to the services. |
+| `QITS_PUBLIC_STATUS_PRINCIPAL` | `application:qits-deployments-goservice` | The one application that may read the status. |
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often `summary` is written. |
 | `QITS_PUBLIC_MAX_REQUESTS`, `_PER_PRINCIPAL`, `_PER_SESSION`, `_PER_SOURCE` | `64`, `32`, `16`, `8` | Forwarded requests at once. `_PER_SOURCE` is for one address on one host, at most a quarter of all. |
 | `QITS_PUBLIC_MAX_CONNECTIONS`, `_PER_SOURCE` | `256`, `32` | Public connections. |

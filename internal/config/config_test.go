@@ -14,7 +14,7 @@ const table = `{"version":1,"hosts":[{"host":"nodes.public.example.test","projec
 
 func setAll(t *testing.T, anchors string) {
 	for _, name := range []string{"QITS_HTTP_ADDR", "QITS_PUBLIC_ADDR", "QITS_TLS_CERT_FILE", "QITS_TLS_KEY_FILE", "QITS_TLS_RELOAD_INTERVAL", "QITS_PUBLIC_DRAIN_TIMEOUT",
-		"QITS_PUBLIC_PORT", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID",
+		"QITS_PUBLIC_PORT", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID", "QITS_PUBLIC_STATUS_PRINCIPAL",
 		"QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL", "QITS_PUBLIC_SUMMARY_INTERVAL",
 		"QITS_PUBLIC_MAX_REGISTERING", "QITS_PUBLIC_HANDSHAKE_TIMEOUT", "QITS_PUBLIC_SLOT_WAIT", "QITS_PUBLIC_CERT_TIMEOUT", "QITS_PUBLIC_MAX_PENDING",
 		"QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", "QITS_PUBLIC_MAX_SESSIONS", "QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL",
@@ -47,7 +47,8 @@ func TestDefaults(t *testing.T) {
 		c.BodyTimeout != 30*time.Second || c.MaxConnectionsPerSource != 32 || c.MaxRequestsPerSource != 8 ||
 		c.MaxRequestDuration != 5*time.Minute || c.MinTransferRate != 1024 ||
 		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 16 ||
-		c.MaxHandshakesPerSource != 16 || c.MaxPendingPerSource != 64 {
+		c.MaxHandshakesPerSource != 16 || c.MaxPendingPerSource != 64 ||
+		c.StatusPrincipal != "application:qits-deployments-goservice" {
 		t.Fatalf("defaults: %+v", c)
 	}
 	if !c.Table.Granted("nodes.public.example.test", "application:nodes-control", "/join") || c.Anchors == nil {
@@ -114,6 +115,8 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"no transfer rate":                      func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "0") },
 		"a transfer rate of one byte":           func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "1") },
 		"a huge transfer rate":                  func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "100000000") },
+		"a status principal of another kind":    func() { t.Setenv("QITS_PUBLIC_STATUS_PRINCIPAL", "user:somebody") },
+		"a status principal with no kind":       func() { t.Setenv("QITS_PUBLIC_STATUS_PRINCIPAL", "qits-deployments") },
 		"a minute's handshake":                  func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_TIMEOUT", "2m") },
 	} {
 		setAll(t, string(ca.PEM))

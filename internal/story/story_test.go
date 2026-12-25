@@ -31,6 +31,7 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
@@ -105,10 +106,12 @@ func start(t *testing.T, o options) *env {
 	}
 	registry := routing.NewRegistry()
 	registry.SetTable(1, table.Granted)
+	counts, started := &stats.Stats{}, time.Now()
 	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log,
 		FirstClaimTimeout: o.firstClaim, MaxSessions: o.maxSessions, MaxSessionsPerPrincipal: o.maxPerPrincipal,
 		MaxStreams: 2 * o.maxRequests, MaxStreamsPerSession: 2 * o.maxPerSession, StreamCloseTimeout: o.streamCloseTimeout,
-		MaxStreamsPerPrincipal: 2 * o.maxRequestsPerPrincipal}
+		MaxStreamsPerPrincipal: 2 * o.maxRequestsPerPrincipal,
+		StatusPrincipal:        "application:" + statusReader, Stats: counts, Started: started}
 
 	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.public.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
@@ -128,7 +131,7 @@ func start(t *testing.T, o options) *env {
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	handler := &proxy.Handler{
 		Registry: registry, Table: func() *claims.Table { return table }, PublicPort: port,
-		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax, MaxHeld: o.maxRequests, Log: o.log,
+		Stats: counts, Started: started, HoldWindow: o.holdWindow, HoldMax: o.holdMax, MaxHeld: o.maxRequests, Log: o.log,
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
 			SharedSources: o.sharedSources, ResponseHeaderTimeout: o.responseHeaderTimeout,

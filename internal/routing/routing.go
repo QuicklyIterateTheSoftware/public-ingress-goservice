@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // The refusal reasons of the registration API (contract C3).
@@ -176,6 +177,7 @@ type Registry struct {
 	sessions map[*Session]bool
 	routes   map[route][]*Session
 	next     map[route]int
+	since    map[route]time.Time // when each route last went live
 	changed  chan struct{}
 	seq      uint64
 	grants   Grants
@@ -187,6 +189,7 @@ func NewRegistry() *Registry {
 		sessions: map[*Session]bool{},
 		routes:   map[route][]*Session{},
 		next:     map[route]int{},
+		since:    map[route]time.Time{},
 		changed:  make(chan struct{}),
 	}
 }
@@ -198,7 +201,20 @@ func (r *Registry) Changed() <-chan struct{} {
 	return r.changed
 }
 
+// signal ends every change of the routes, under the lock of the change. A
+// route keeps its since while sessions replace each other on it, also when
+// one claim takes it off and puts it back. The caller holds mu.
 func (r *Registry) signal() {
+	for at := range r.since {
+		if len(r.routes[at]) == 0 {
+			delete(r.since, at)
+		}
+	}
+	for at := range r.routes {
+		if _, ok := r.since[at]; !ok {
+			r.since[at] = time.Now()
+		}
+	}
 	close(r.changed)
 	r.changed = make(chan struct{})
 }
@@ -363,6 +379,27 @@ func (r *Registry) Holders(host, prefix string) []*Session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]*Session(nil), r.routes[route{host, prefix}]...)
+}
+
+// Live is a routed prefix of a host.
+type Live struct {
+	Host, Prefix string
+	// Principal is the one application whose sessions are routed there.
+	Principal string
+	// Since is when the first of them came, with no gap after it.
+	Since    time.Time
+	Sessions int
+}
+
+// Routes are the prefixes with a session now, in no order.
+func (r *Registry) Routes() []Live {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]Live, 0, len(r.routes))
+	for at, list := range r.routes {
+		out = append(out, Live{Host: at.host, Prefix: at.prefix, Principal: list[0].Principal, Since: r.since[at], Sessions: len(list)})
+	}
+	return out
 }
 
 // Prefixes is what s holds now.

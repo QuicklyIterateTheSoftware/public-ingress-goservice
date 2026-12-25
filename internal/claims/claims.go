@@ -83,6 +83,10 @@ var (
 	platformCookies = []string{"qits-session", "qits-device", "qits-sid", "__Host-qits-device"}
 )
 
+// ValidPrincipal tells whether p is an application's principal,
+// "application:<name>".
+func ValidPrincipal(p string) bool { return principalGrammar.MatchString(p) }
+
 // normalCookie is name as the client libraries compare cookie names:
 // lower case, with - for _.
 func normalCookie(name string) string { return strings.ReplaceAll(strings.ToLower(name), "_", "-") }
@@ -153,7 +157,7 @@ func (n *counts) check(h Host) error {
 	held := map[string]string{}
 	for _, e := range h.Endpoints {
 		at := h.Host + e.Path
-		if !principalGrammar.MatchString(e.Principal) {
+		if !ValidPrincipal(e.Principal) {
 			return fmt.Errorf("claims: %q is no application principal", e.Principal)
 		}
 		if !prefixGrammar.MatchString(e.Path) {

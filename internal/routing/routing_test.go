@@ -5,6 +5,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestPrefixRules(t *testing.T) {
@@ -172,4 +174,40 @@ func TestHostsShareNoRoute(t *testing.T) {
 	if _, _, ok := r.Pick("one", "/x"); ok {
 		t.Fatal("a removed session still routes")
 	}
+}
+
+// A route keeps its since while the sessions of its application replace each
+// other, and gets a new one after a gap.
+func TestSinceSurvivesAHandOverAndEndsWithAGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := NewRegistry()
+		r.SetTable(1, all)
+		start := time.Now()
+		at := func(want time.Duration, sessions int) {
+			t.Helper()
+			live := r.Routes()
+			if len(live) != 1 || live[0].Host != "one" || live[0].Prefix != "/a" || live[0].Principal != "application:a" ||
+				live[0].Sessions != sessions || live[0].Since.Sub(start) != want {
+				t.Fatalf("after %s: %+v, want %d sessions since %s", time.Since(start), live, sessions, want)
+			}
+		}
+		old, next, last := session("application:a"), session("application:a"), session("application:a")
+		r.Claim(old, []string{"/a"})
+		time.Sleep(time.Minute)
+		r.Claim(old, []string{"/a"}) // the only session claims again
+		at(0, 1)
+		r.Claim(next, []string{"/a"})
+		at(0, 2)
+		time.Sleep(time.Minute)
+		r.Release(old)
+		r.Remove(old)
+		at(0, 1)
+		r.Remove(next)
+		if live := r.Routes(); len(live) != 0 || len(r.since) != 0 {
+			t.Fatalf("with no session: %+v, %v", live, r.since)
+		}
+		time.Sleep(time.Minute)
+		r.Claim(last, []string{"/a"})
+		at(3*time.Minute, 1)
+	})
 }

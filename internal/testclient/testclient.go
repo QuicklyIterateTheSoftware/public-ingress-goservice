@@ -28,6 +28,7 @@ type Client struct {
 	Session  *yamux.Session
 	control  net.Conn
 	replies  chan register.Message
+	statuses chan register.StatusMessage
 	server   *http.Server
 	served   chan struct{}
 
@@ -76,7 +77,8 @@ func Dial(t testing.TB, o Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{instance: o.Instance, Session: sess, control: control, replies: make(chan register.Message, 16), served: make(chan struct{})}
+	c := &Client{instance: o.Instance, Session: sess, control: control, replies: make(chan register.Message, 16),
+		statuses: make(chan register.StatusMessage, 1), served: make(chan struct{})}
 	go c.read()
 	t.Cleanup(func() { _ = sess.Close() })
 	return c, nil
@@ -85,6 +87,7 @@ func Dial(t testing.TB, o Options) (*Client, error) {
 func (c *Client) read() {
 	defer close(c.replies)
 	s := bufio.NewScanner(c.control)
+	s.Buffer(nil, 16<<20) // a status is one long line
 	for s.Scan() {
 		var m register.Message
 		if json.Unmarshal(s.Bytes(), &m) != nil {
@@ -94,6 +97,14 @@ func (c *Client) read() {
 			c.mu.Lock()
 			c.revoked = append(c.revoked, m)
 			c.mu.Unlock()
+			continue
+		}
+		if m.Op == "status" {
+			var st register.StatusMessage
+			if json.Unmarshal(s.Bytes(), &st) != nil {
+				return
+			}
+			c.statuses <- st
 			continue
 		}
 		c.replies <- m
@@ -126,6 +137,23 @@ func (c *Client) Claim(prefixes ...string) (register.Message, error) {
 		return m, nil
 	case <-time.After(15 * time.Second):
 		return register.Message{}, errors.New("no answer to the claim")
+	}
+}
+
+// Status asks for the status and returns the answer, or an error when none
+// comes within d: an ingress that does not answer this application says
+// nothing.
+func (c *Client) Status(d time.Duration) (register.Status, error) {
+	if err := c.send(register.Message{Op: "status"}); err != nil {
+		return register.Status{}, err
+	}
+	select {
+	case m := <-c.statuses:
+		return m.Status, nil
+	case <-c.Session.CloseChan():
+		return register.Status{}, errors.New("the session closed")
+	case <-time.After(d):
+		return register.Status{}, errors.New("no answer to status")
 	}
 }
 

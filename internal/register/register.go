@@ -36,6 +36,7 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
+	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 )
 
 // ALPN is the registration protocol's name.
@@ -69,6 +70,12 @@ type Server struct {
 	// TaskID names this public-ingress task in `claimed`.
 	TaskID string
 	Log    *slog.Logger
+	// StatusPrincipal is the one application whose op `status` is answered
+	// (status.go); from any other it is an unknown op. Empty: nobody's.
+	// Stats has the counts of the answer, and Started is when they began.
+	StatusPrincipal string
+	Stats           *stats.Stats
+	Started         time.Time
 	// HandshakeTimeout bounds the wait for the control stream (default 10 s).
 	HandshakeTimeout time.Duration
 	// FirstClaimTimeout is how long a session may stay without a granted
@@ -103,6 +110,8 @@ type Server struct {
 	closed   bool
 	draining bool
 	ids      atomic.Int64
+	// answering has room for the one status answer made at a time.
+	answering chan struct{}
 	// The last line per kind (rare), at most maxRare kinds; past them new
 	// kinds share rareOverflow.
 	lastRare     *bounded.Map[string, *time.Time]
@@ -227,6 +236,7 @@ type conn struct {
 	writeMu sync.Mutex
 	control net.Conn
 	granted atomic.Bool // a claim was granted
+	asked   atomic.Bool // its status was asked for (and may be: StatusPrincipal)
 
 	// The control loop's own: no lock.
 	strikes    int
@@ -610,6 +620,11 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		s.guarded(g, sess.ID, sess.Principal, sess.Serial)
 		l := sess.Label()
 		cookies, headers := sess.Dropped()
+		if c.asked.Load() && !c.granted.Load() && c.strikes == 0 && c.suppressed == 0 {
+			// It asked for the status and did nothing else. The reader comes
+			// again and again: no line, not even a summarised one.
+			return
+		}
 		if !c.granted.Load() && time.Since(opened) < shortSession && cookies == 0 && headers == 0 && c.suppressed == 0 {
 			// A session that never held a grant and lived briefly is only
 			// counted: a reconnect loop must not log a line each. A
@@ -633,6 +648,11 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	// A session that holds no granted claim by the deadline ends.
 	firstClaim := time.AfterFunc(s.firstClaimTimeout(), func() {
 		if c.granted.Load() {
+			return
+		}
+		if c.asked.Load() {
+			// It got its status and stayed: it ends as any other, unlogged.
+			_ = ys.Close()
 			return
 		}
 		s.log().Warn("ended a session that claimed nothing in time", "event", "refused", "reason", NoClaim,
@@ -697,17 +717,33 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 			c.held, c.label = "", ""
 			s.log().Info("a claiming session released its prefixes", "event", "release", "session", sess.ID,
 				"principal", sess.Principal, "instance", sess.Label().Instance, "serial", sess.Serial)
-		default:
-			c.strikes++
-			if c.logs() {
-				s.log().Info("an unknown control op; ignored", "session", sess.ID, "serial", sess.Serial, "op", short(m.Op))
+		case "status":
+			// Once per session, and for one application only.
+			if s.StatusPrincipal == "" || sess.Principal != s.StatusPrincipal || c.asked.Load() {
+				s.unknownOp(c, m.Op)
+				break
 			}
+			c.asked.Store(true)
+			if !s.answerStatus(c) {
+				return
+			}
+		default:
+			s.unknownOp(c, m.Op)
 		}
 		if c.strikes >= maxStrikes {
 			s.log().Warn("ended a session that sent too many refused, unknown or release lines", "event", "refused",
 				"reason", ControlFlood, "session", sess.ID, "principal", sess.Principal, "serial", sess.Serial)
 			return
 		}
+	}
+}
+
+// unknownOp counts and logs a control op that is not known, or not to this
+// session's application.
+func (s *Server) unknownOp(c *conn, op string) {
+	c.strikes++
+	if c.logs() {
+		s.log().Info("an unknown control op; ignored", "session", c.session.ID, "serial", c.session.Serial, "op", short(op))
 	}
 }
 
