@@ -111,7 +111,7 @@ func TestTheStatusLine(t *testing.T) {
 	if !strings.HasPrefix(head, `{"op":"status","status":{"startedAt":"2`) || !strings.Contains(head, `Z","now":"2`) {
 		t.Errorf("the line starts %q", head)
 	}
-	if want := `[{"host":"` + publicHost + `","path":"/git","principal":"` + githost + `","live":false,"sessions":0,"requests":0}]}}` + "\n"; paths != want {
+	if want := `[{"host":"` + publicHost + `","path":"/git","principal":"` + githost + `","live":false,"sessions":0,"requests":0,"source":"table"}],"conflicts":[]}}` + "\n"; paths != want {
 		t.Errorf("paths %q, want %q", paths, want)
 	}
 }

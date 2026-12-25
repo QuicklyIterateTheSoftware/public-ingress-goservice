@@ -331,3 +331,60 @@ func TestPublicKeysAndIDsParseStrictly(t *testing.T) {
 		}
 	}
 }
+
+// At most MaxIssuers issuers are held; one whose last certificate ended
+// verifies nothing and frees its place, and Forget drops one at once.
+func TestIssuersAreBoundedAndEndWithTheirCertificate(t *testing.T) {
+	var s Store
+	now := time.Now()
+	pubKey, priv, _ := ed25519.GenerateKey(nil)
+	key := sign(priv, [16]byte{1}, now.Add(3*time.Hour))
+	for i := range MaxIssuers {
+		at := Issuer{Host: "one.public.example.org", Principal: fmt.Sprintf("application:a%d", i)}
+		if !s.Admit(at, now.Add(time.Hour), now) {
+			t.Fatalf("issuer %d refused", i)
+		}
+	}
+	extra := Issuer{Host: "two.public.example.org", Principal: "application:b"}
+	if s.Admit(extra, now.Add(time.Hour), now) {
+		t.Fatal("a 17th issuer admitted")
+	}
+	first := Issuer{Host: "one.public.example.org", Principal: "application:a0"}
+	if !s.Admit(first, now.Add(2*time.Hour), now) {
+		t.Fatal("a held issuer refused again")
+	}
+	s.SetKeys(first, []ed25519.PublicKey{pubKey})
+	if !s.Valid(first.Host, key, now) {
+		t.Fatal("the key does not verify")
+	}
+	later := now.Add(time.Hour + time.Minute)
+	if !s.Valid(first.Host, key, later) {
+		t.Fatal("the key stopped verifying before the issuer's latest certificate ended")
+	}
+	if s.Issuers(later) != 1 || !s.Admit(extra, later.Add(time.Hour), later) {
+		t.Fatalf("the ended issuers kept their places: %d", s.Issuers(later))
+	}
+	if s.Valid(first.Host, key, now.Add(2*time.Hour)) {
+		t.Error("a key verifies after its issuer's last certificate ended")
+	}
+	s.Forget(first)
+	if s.Valid(first.Host, key, now) {
+		t.Error("a forgotten issuer's key verifies")
+	}
+}
+
+// Extend keeps a held issuer until a later end; it adds none.
+func TestExtendKeepsAHeldIssuer(t *testing.T) {
+	var s Store
+	now := time.Now()
+	at := Issuer{Host: testHost, Principal: "application:a"}
+	s.Extend(at, now.Add(time.Hour))
+	if s.Issuers(now) != 0 {
+		t.Fatal("Extend added an issuer")
+	}
+	s.Admit(at, now.Add(time.Minute), now)
+	s.Extend(at, now.Add(time.Hour))
+	if s.Issuers(now.Add(30*time.Minute)) != 1 {
+		t.Fatal("Extend did not keep it")
+	}
+}

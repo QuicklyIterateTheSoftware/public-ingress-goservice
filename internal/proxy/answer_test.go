@@ -540,7 +540,7 @@ func TestAnAnswerKeepsTheBrowsersSecret(t *testing.T) {
 	}
 	table := tableB([]string{"sid"})
 	h := &Handler{CookieKeys: func() [][]byte { return [][]byte{testKey} }, Table: func() *claims.Table { return table }}
-	if got := h.requestCookies([]string{"__Host-qpb=" + testBrowser + "; " + claim}, testHost, "/b", time.Now()); got != "sid=1" {
+	if got := h.requestCookies([]string{"__Host-qpb=" + testBrowser + "; " + claim}, nil, testHost, "/b", time.Now()); got != "sid=1" {
 		t.Errorf("the cookie set does not verify: %q", got)
 	}
 }

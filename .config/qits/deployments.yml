@@ -6,9 +6,11 @@
 # dials it on a private network, and it dials nothing (qits-3523).
 application: public-ingress
 
-# THE INGRESS OF ALL PROJECTS (qits-5007): the deployer hands it the table of the approved
-# endpoints (QITS_PUBLIC_ENDPOINT_TABLE) and a certificate for *.public.<domain>, and answers the
-# names <project>.public.<domain>. Only this application of this repository, in the project
+# THE INGRESS OF ALL PROJECTS (qits-5007): the deployer hands it a certificate for
+# *.public.<domain> and, optionally, the table of the approved endpoints
+# (QITS_PUBLIC_ENDPOINT_TABLE, the fallback for services whose certificate states nothing), and it
+# answers the names <project>.public.<domain>. What a service may publish comes from its workload
+# certificate (qits-5263), so a new path needs no new release of the ingress. Only this application of this repository, in the project
 # `public`, may state it. THE KEY IS NEW (qits-5006): a deployer without it does not know the key
 # and refuses this whole file, so that deployer has to be live before the first release from here.
 #
@@ -49,19 +51,19 @@ update_order: stop-first
 stop_grace_period: 15s
 
 # MEMORY: every limit that a client can fill is capped, and the worst case of all of them together
-# is ~277 MiB (internal/config Budget), and 1 MiB more for each issuer of download keys that the
-# table names on a host. The number of projects does not change it: they share each
-# limit. 336m holds it, with the Go heap's soft limit at 85 % (285 MiB), derived at start from the
-# cgroup. The service refuses to start if its limits do not fit the container.
-memory: 336m
+# is ~297 MiB (internal/config Budget), 16 issuers of download keys (1 MiB each) and the
+# certificates' statements included. Neither the number of projects nor the table changes it:
+# they share each limit. 352m holds it, with the Go heap's soft limit at 85 % (299 MiB), derived
+# at start from the cgroup. The service refuses to start if its limits do not fit the container.
+memory: 352m
 
 # ITS OWN CERTIFICATE, for *.public.<domain> only, never the platform's shared wildcard key. The
 # deployer hands it over as swarm secrets (QITS_TLS_CERT_FILE, QITS_TLS_KEY_FILE). A swarm secret
 # never changes inside a running task, so a renewal is a deployment (restart), dark for seconds.
 # The first task may start with a temporary certificate.
 #
-# No `resources:`: no idp client, no database. What the ingress needs beside the certificate and
-# the table is QITS_TRUST_ANCHORS, which every service gets: a registering service's workload
-# certificate must chain to them. It refuses to start without the table or the anchors.
+# No `resources:`: no idp client, no database. What the ingress needs beside the certificate is
+# QITS_TRUST_ANCHORS, which every service gets: a registering service's workload certificate must
+# chain to them. It refuses to start without the anchors, or with a broken table.
 tls: own
 certificate_reload: restart

@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 )
 
 const (
@@ -14,7 +16,7 @@ const (
 	hostB = "b.public.example.test"
 )
 
-func twoHostNames() []string { return []string{hostA, hostB} }
+var twoHostNames = fair.NewHosts(hostA, hostB)
 
 // Ten refused keys per address and host at once, then one per 6 s; another
 // address, and the same address on another host, keep their own.
@@ -104,7 +106,7 @@ func TestARefusedKeyBucketFitsItsCost(t *testing.T) {
 	var before, after runtime.MemStats
 	a := refusedRates{}
 	now := time.Now()
-	hosts := func() []string { return []string{hostA} }
+	hosts := fair.NewHosts(hostA)
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	for i := range maxRefused {

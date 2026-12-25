@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
@@ -103,7 +104,7 @@ func front(t *testing.T, certs certsource.CertSource, anchors *testpki.CA, regis
 	if register == nil {
 		register = func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) }
 	}
-	f := &server.Front{Hosts: []string{"qits.public.example.test", "nodes.public.example.test"}, Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1", Register: register,
+	f := &server.Front{Hosts: server.HostList("qits.public.example.test", "nodes.public.example.test"), HostSet: fair.NewHosts("qits.public.example.test", "nodes.public.example.test"), Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1", Register: register,
 		MaxClientValidity: 24*time.Hour + 10*time.Minute}
 	srv := server.Public("", server.NotFound(), certs)
 	go f.Serve(ln, srv)
@@ -290,7 +291,7 @@ func startLimited(t *testing.T, maxRegistering int, tune ...func(*server.Front))
 		good: anchors.Application(t, "dev", "qits-onboarding-service"),
 		bad:  public.Application(t, "dev", "qits-onboarding-service"),
 		user: anchors.Issue(t, testpki.Spec{URIs: []string{"urn:qits:principal:user:alice"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})}
-	e.front = &server.Front{Hosts: []string{"qits.public.example.test", "nodes.public.example.test"}, Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1",
+	e.front = &server.Front{Hosts: server.HostList("qits.public.example.test", "nodes.public.example.test"), HostSet: fair.NewHosts("qits.public.example.test", "nodes.public.example.test"), Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "public-ingress/1",
 		Register:          func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) },
 		MaxClientValidity: 24*time.Hour + 10*time.Minute,
 		LogLimiter:        &server.Limiter{Burst: 3, Refill: time.Hour},

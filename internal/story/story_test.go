@@ -29,6 +29,9 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/config"
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
+	"qits.wohlben.eu/public-ingress-goservice/internal/grants"
+	"qits.wohlben.eu/public-ingress-goservice/internal/hosts"
 	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/proxy"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
@@ -60,6 +63,8 @@ type env struct {
 	handler   *proxy.Handler
 	// keys is what the issuers sent, per host (public-138).
 	keys *keys.Store
+	// book is what the certificates state (qits-5263).
+	book *grants.Book
 }
 
 type options struct {
@@ -71,8 +76,8 @@ type options struct {
 	// issuers are publicHost's issuer principals (public-138); those of
 	// further hosts are in more.
 	issuers []string
-	// noHosts leaves the table empty.
-	noHosts bool
+	// noHosts leaves the table empty, noTable leaves it out (nil).
+	noHosts, noTable bool
 	// addr reuses an address: a restarted task.
 	addr string
 	// publicCA and anchors reuse the CAs of an earlier task.
@@ -113,21 +118,28 @@ func start(t *testing.T, o options) *env {
 	if o.noHosts {
 		table.Hosts = nil
 	}
-	registry := routing.NewRegistry()
-	registry.SetTable(1, table.Granted)
-	counts, started := &stats.Stats{}, time.Now()
-	issued := &keys.Store{}
-	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log, Keys: issued,
-		FirstClaimTimeout: o.firstClaim, MaxSessions: o.maxSessions, MaxSessionsPerPrincipal: o.maxPerPrincipal,
-		MaxStreams: 2 * o.maxRequests, MaxStreamsPerSession: 2 * o.maxPerSession, StreamCloseTimeout: o.streamCloseTimeout,
-		MaxStreamsPerPrincipal: 2 * o.maxRequestsPerPrincipal,
-		StatusPrincipal:        "application:" + statusReader, Stats: counts, Started: started}
-
+	if o.noTable {
+		table = nil
+	}
 	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.public.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
 	if _, err := certs.Load(); err != nil {
 		t.Fatal(err)
 	}
+	served := &hosts.Served{Table: table, Leaf: certs.Leaf}
+	shared := fair.NewHosts(table.Names()...)
+	registry := routing.NewRegistry()
+	registry.SetTable(1, table.Granted)
+	counts, started := &stats.Stats{}, time.Now()
+	issued := &keys.Store{}
+	book := &grants.Book{Table: table, Hosts: shared, Keys: issued}
+	reg := &register.Server{Registry: registry, Table: table, Served: served.Host, Hosts: shared, Grants: book,
+		TaskID: "task-1", Log: o.log, Keys: issued,
+		FirstClaimTimeout: o.firstClaim, MaxSessions: o.maxSessions, MaxSessionsPerPrincipal: o.maxPerPrincipal,
+		MaxStreams: 2 * o.maxRequests, MaxStreamsPerSession: 2 * o.maxPerSession, StreamCloseTimeout: o.streamCloseTimeout,
+		MaxStreamsPerPrincipal: 2 * o.maxRequestsPerPrincipal,
+		StatusPrincipal:        "application:" + statusReader, Stats: counts, Started: started}
+
 	if o.holdMax == 0 {
 		o.holdMax = 2 * time.Second
 	}
@@ -140,7 +152,7 @@ func start(t *testing.T, o options) *env {
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	handler := &proxy.Handler{
-		Registry: registry, Keys: issued, Table: func() *claims.Table { return table }, PublicPort: port,
+		Registry: registry, Keys: issued, Table: func() *claims.Table { return table }, PublicPort: port, Grants: book, Hosts: shared,
 		Stats: counts, Started: started, HoldWindow: o.holdWindow, HoldMax: o.holdMax, MaxHeld: o.maxRequests, Log: o.log,
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
@@ -149,11 +161,11 @@ func start(t *testing.T, o options) *env {
 	}
 	front := &server.Front{Certs: certs, Anchors: o.anchors.Pool(), RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity: config.DefaultMaxClientValidity, SharedSources: o.sharedSources, MaxConns: o.maxConns}
-	front.Hosts = table.Names()
-	srv := server.Public("", server.OnlyHosts(table.Names(), port, nil, handler), certs)
+	front.Hosts, front.HostSet = served.Host, shared
+	srv := server.Public("", server.OnlyHosts(served.Host, port, nil, handler), certs)
 	go front.Serve(ln, srv)
 	e := &env{
-		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler, keys: issued,
+		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler, keys: issued, book: book,
 		publicURL: "https://" + publicHost + ":" + port,
 		addr:      ln.Addr().String(),
 		public:    &http.Client{Transport: toListener(ln.Addr().String(), &tls.Config{RootCAs: o.publicCA.Pool(), ServerName: publicHost})},

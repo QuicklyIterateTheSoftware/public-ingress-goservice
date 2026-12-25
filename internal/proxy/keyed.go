@@ -11,12 +11,12 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 )
 
-// Download keys (public-138, as qits-public's qits-5197). A path the table
-// does not grant as open on its host (an endpoint with access key, or a path
-// no endpoint of the host covers) answers only to a request with a valid key
-// of an issuer of that host, before the route lookup: so a stranger learns
-// neither the host's table nor which service is up. Package keys checks a
-// key.
+// Download keys (public-138, as qits-public's qits-5197). A path that is not
+// open on its host (a path its holder's certificate or the table states with
+// access key, a remembered path, or a path nothing covers) answers only to a
+// request with a valid key of an issuer of that host, before anything is
+// answered from the route: so a stranger learns neither the host's paths nor
+// which service is up. Package keys checks a key.
 
 // KeyHeader carries a download key; basic auth's password and the query
 // parameter k are read after it.
@@ -153,9 +153,9 @@ func newRefusedBucket(now time.Time) *bucket {
 }
 
 // allow takes one refusal of source on host and tells whether it had room.
-// No source (shared addresses): always. hosts are the table's, which share
-// the buckets.
-func (a *refusedRates) allow(source, host string, hosts func() []string, now time.Time) bool {
+// No source (shared addresses): always. hosts are those that share the
+// buckets: with a session now, and the table's.
+func (a *refusedRates) allow(source, host string, hosts *fair.Hosts, now time.Time) bool {
 	if source == "" {
 		return true
 	}
@@ -163,9 +163,9 @@ func (a *refusedRates) allow(source, host string, hosts func() []string, now tim
 	defer a.mu.Unlock()
 	if a.buckets == nil {
 		a.buckets, a.overflow = map[addrKey]*bucket{}, map[string]*bucket{}
-		a.pool = fair.New(orDefaultInt(a.max, maxRefused), hosts())
+		a.pool = fair.Shared(orDefaultInt(a.max, maxRefused), hosts)
 	}
-	b := a.bucket(addrKey{source, host}, now)
+	b := a.bucket(addrKey{source, host}, hosts.Has(host), now)
 	b.refill(now)
 	if b.tokens < 1 {
 		return false
@@ -175,8 +175,9 @@ func (a *refusedRates) allow(source, host string, hosts func() []string, now tim
 }
 
 // bucket is the bucket of k, a new one if there is room, else k's host's
-// overflow bucket. The caller holds mu.
-func (a *refusedRates) bucket(k addrKey, now time.Time) *bucket {
+// overflow bucket; hosts that share no limit (no session, not in the table:
+// any name a stranger puts in SNI) share one. The caller holds mu.
+func (a *refusedRates) bucket(k addrKey, shares bool, now time.Time) *bucket {
 	if b, ok := a.buckets[k]; ok {
 		return b
 	}
@@ -195,10 +196,14 @@ func (a *refusedRates) bucket(k addrKey, now time.Time) *bucket {
 		a.pool.Take(k.host, 1)
 		return b
 	}
-	if a.overflow[k.host] == nil {
-		a.overflow[k.host] = newRefusedBucket(now)
+	at := k.host
+	if !shares {
+		at = ""
 	}
-	return a.overflow[k.host]
+	if a.overflow[at] == nil {
+		a.overflow[at] = newRefusedBucket(now)
+	}
+	return a.overflow[at]
 }
 
 // len is how many buckets are held.
@@ -208,15 +213,12 @@ func (a *refusedRates) len() int {
 	return len(a.buckets)
 }
 
-// checkKey lets a request on path p of host go on, or answers 401 or 429
-// and tells that it did. keyed tells whether the request carries a valid
-// key of an issuer of host (then the answer gets keyedHeaders, on an open
-// path too). A wrong key on an open path is no refusal.
-func (h *Handler) checkKey(w http.ResponseWriter, r *http.Request, host, p string, sources []string, now time.Time) (keyed, answered bool) {
-	var table *claims.Table
-	if h.Table != nil {
-		table = h.Table()
-	}
+// checkKey lets a request on a path of host whose access is access go on,
+// or answers 401 or 429 and tells that it did. keyed tells whether the
+// request carries a valid key of an issuer of host (then the answer gets
+// keyedHeaders, on an open path too). A wrong key on an open path is no
+// refusal.
+func (h *Handler) checkKey(w http.ResponseWriter, r *http.Request, host, access string, sources []string, now time.Time) (keyed, answered bool) {
 	key, found := credential(r)
 	if found && h.Keys.Valid(host, key, now) {
 		// On an open path too: a link may carry the key in its query
@@ -224,22 +226,28 @@ func (h *Handler) checkKey(w http.ResponseWriter, r *http.Request, host, p strin
 		keyedHeaders(w.Header())
 		return true, false
 	}
-	if table.Access(host, p) == claims.AccessOpen {
+	if access == claims.AccessOpen {
 		// An open path goes on as before, with or without a key.
 		return false, false
 	}
+	h.refuseKey(w, sources, host, now)
+	return false, true
+}
+
+// refuseKey answers a request without a valid key 401, or 429 past its
+// address's refusals.
+func (h *Handler) refuseKey(w http.ResponseWriter, sources []string, host string, now time.Time) {
 	var source string
 	if len(sources) > 0 {
 		source = sources[0]
 	}
-	if !h.refusedKeys.allow(source, host, table.Names, now) {
+	if !h.refusedKeys.allow(source, host, h.hostSet(), now) {
 		h.Stats.KeyLimited()
 		w.Header().Set("Retry-After", "6")
 		http.Error(w, "429 too many requests", http.StatusTooManyRequests)
-		return false, true
+		return
 	}
 	h.Stats.KeyRefused()
 	w.Header().Set("WWW-Authenticate", keyRefusedAuthHeader)
 	http.Error(w, keyRefusedBody, http.StatusUnauthorized)
-	return false, true
 }

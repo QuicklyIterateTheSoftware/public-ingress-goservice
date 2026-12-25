@@ -1,6 +1,7 @@
 // Package testpki makes certificates for tests: a CA, server certificates
 // and workload certificates of the platform's shape (one principal URI SAN,
-// clientAuth). Test support only.
+// clientAuth, and the URI names that state what a service may publish).
+// Test support only.
 package testpki
 
 import (
@@ -150,6 +151,22 @@ func (ca *CA) Application(t testing.TB, env, name string) tls.Certificate {
 		DNS:  []string{env + "-" + name},
 		URIs: []string{"urn:qits:principal:application:" + name},
 		EKU:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+	})
+}
+
+// Stated is a workload certificate of `application:<name>`, as Application
+// makes it, whose URI names also state what the service may publish:
+// publicgrant's urn:qits:public:<host><path>?access=... and
+// urn:qits:public-issuer:<host>, as the CA writes them (qits-5263). It is
+// issued at notBefore (zero: 5 min ago) and valid for validity (zero: a
+// workload certificate's 24 h 5 min).
+func (ca *CA) Stated(t testing.TB, env, name string, notBefore time.Time, validity time.Duration, uris ...string) tls.Certificate {
+	return ca.Issue(t, Spec{
+		DNS:       []string{env + "-" + name},
+		URIs:      append([]string{"urn:qits:principal:application:" + name}, uris...),
+		EKU:       []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		NotBefore: notBefore,
+		Validity:  validity,
 	})
 }
 

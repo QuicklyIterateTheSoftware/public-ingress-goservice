@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
@@ -31,14 +30,17 @@ import (
 // registration needs no port of its own and no network of its own: services
 // reach it at the public name, as anyone does (qits-3523).
 type Front struct {
-	// Hosts are the names served, the endpoint table's, in lower case. A
-	// ClientHello whose server name (lower-cased, one trailing dot dropped)
-	// is absent or none of them is refused in the handshake with
-	// unrecognized_name: the public and the claiming services alike. The
-	// node's other names reach the same address, and the wildcard
-	// certificate covers hosts that are not in the table. Empty refuses
-	// every client.
-	Hosts []string
+	// Hosts names the host a server name names, if it is served (in lower
+	// case, one trailing dot dropped: hosts.Served.Host): the table's, and
+	// one label below the *.public.<domain> of the current certificate. A
+	// ClientHello whose server name is absent or not served is refused in
+	// the handshake with unrecognized_name: the public and the claiming
+	// services alike. The node's other names reach the same address. Nil
+	// refuses every client.
+	Hosts HostFunc
+	// HostSet are the hosts that share the connections (package fair):
+	// those with a session now and the table's. Nil: no host has a part.
+	HostSet *fair.Hosts
 	// Certs is the public certificate, for both kinds of client.
 	Certs certsource.CertSource
 	// Anchors are the platform's trust anchors, and only those.
@@ -378,7 +380,7 @@ func (f *Front) admit(raw *trackedConn, tc net.Conn, addr, host string) bool {
 		f.mu.Lock()
 		if f.conns == nil {
 			f.conns = map[net.Conn]*conn{}
-			f.perHost = fair.New(max, f.Hosts)
+			f.perHost = fair.Shared(max, f.HostSet)
 		}
 		var victim *conn
 		reason := ""
@@ -1210,7 +1212,7 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			// The whole ClientHello is in: the rest of the client's flight
 			// gets its own byte limit.
 			r.limit.allow(MaxClientFlight)
-			if !slices.Contains(f.Hosts, claims.NormalHost(hello.ServerName)) {
+			if _, ok := f.host(hello.ServerName); !ok {
 				r.wrongName = true
 				// Go sends internal_error for a refused hello; the
 				// alert a client can understand goes first, in plain
@@ -1240,8 +1242,16 @@ const afterCheck = time.Second
 
 var unrecognizedName = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70}
 
+// host is the served host of a server name.
+func (f *Front) host(serverName string) (string, bool) {
+	if f.Hosts == nil {
+		return "", false
+	}
+	return f.Hosts(serverName)
+}
+
 var (
-	errWrongName = errors.New("the server name is no host of the endpoint table")
+	errWrongName = errors.New("the server name is no host served")
 	errShed      = errors.New("too many registrations of this source wait for their certificate")
 )
 
@@ -1403,7 +1413,8 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 		_ = tc.Close()
 		return
 	}
-	if f.perSourceInit(); !f.admit(raw, tc, addr, claims.NormalHost(tc.ConnectionState().ServerName)) {
+	host, _ := f.host(tc.ConnectionState().ServerName)
+	if f.perSourceInit(); !f.admit(raw, tc, addr, host) {
 		_ = raw.Close()
 		return
 	}

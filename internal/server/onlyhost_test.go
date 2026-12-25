@@ -16,7 +16,7 @@ var (
 )
 
 func only(hosts []string, seen *string) http.Handler {
-	return server.OnlyHosts(hosts, "8443", nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return server.OnlyHosts(server.HostList(hosts...), "8443", nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if seen != nil {
 			*seen = server.HostOf(r)
 		}

@@ -158,8 +158,15 @@ func TestEachHostServesItsOwnPaths(t *testing.T) {
 				t.Errorf("%s%s: the service saw Host %q and %v", tc.host, tc.path, got.Host, got.Header)
 			}
 		}
-		// A host with a valid certificate name that is not in the table.
-		if _, err := c.Get("https://other.public.example.test:" + port + "/shared"); err == nil || !strings.Contains(err.Error(), "unrecognized name") {
+		// A host the certificate covers that is not in the table: served
+		// (qits-5263), with no service, so 401 for every path.
+		if res, err := c.Get("https://other.public.example.test:" + port + "/shared"); err != nil || res.StatusCode != http.StatusUnauthorized {
+			t.Errorf("a host with no service: %v %v, want 401", res, err)
+		} else {
+			res.Body.Close()
+		}
+		// Two labels below the certificate's domain: no host of it.
+		if _, err := c.Get("https://a.other.public.example.test:" + port + "/shared"); err == nil || !strings.Contains(err.Error(), "unrecognized name") {
 			t.Errorf("an unknown host: %v, want unrecognized name", err)
 		}
 	}
@@ -392,11 +399,20 @@ func TestTheOldProtocolNameRegistersNothing(t *testing.T) {
 	}
 }
 
-// With an empty table the ingress runs and refuses every client, service or
-// public, on every name.
+// With an empty table the ingress runs; the hosts its certificate covers
+// complete the handshake and answer 401 to every path, and a service whose
+// certificate states nothing may claim nothing. A name the certificate does
+// not cover, or none, is refused in the handshake.
 func TestAnEmptyTableServesNothing(t *testing.T) {
 	e := start(t, options{noHosts: true})
-	for _, name := range []string{publicHost, nodesHost, ""} {
+	for _, host := range []string{publicHost, nodesHost} {
+		e.refusedAt(t, host, host, "/githost/public", nil)
+	}
+	c := e.dial(t, "qits-githost-goservice")
+	if m, err := c.Claim("/githost/public"); err != nil || m.Op != "refused" || m.Reason != routing.NotDeclared {
+		t.Errorf("a claim: %+v %v", m, err)
+	}
+	for _, name := range []string{"nodes.public.example.org", "a.b.public.example.test", ""} {
 		for _, proto := range []string{"h2", "http/1.1", "public-ingress/1"} {
 			conn, err := tls.Dial("tcp", e.addr, &tls.Config{ServerName: name, InsecureSkipVerify: true, NextProtos: []string{proto}})
 			if err == nil {

@@ -57,15 +57,14 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
-// Missing configuration stops the start: no endpoint table, no
-// anchors, an anchor that is no CA. public-ingress needs no idp client: none of
+// Missing or broken configuration stops the start: a broken endpoint table,
+// no anchors, an anchor that is no CA. public-ingress needs no idp client: none of
 // QITS_RESOURCE_IDP_* is read.
 func TestMissingConfigurationStopsTheStart(t *testing.T) {
 	ca := testpki.NewCA(t, "anchors")
 	leaf := ca.Application(t, "dev", "x")
 	leafPEM := "-----BEGIN CERTIFICATE-----\n" + b64(leaf.Certificate[0]) + "-----END CERTIFICATE-----\n"
 	for name, set := range map[string]func(){
-		"no endpoint table":                  func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", "") },
 		"broken endpoint table":              func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", "{") },
 		"another table version":              func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":2,"hosts":[]}`) },
 		"qits-public's table":                func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":1,"claims":[]}`) },
@@ -161,7 +160,7 @@ func b64(der []byte) string {
 	return b.String()
 }
 
-// The defaults' worst case fits the 256 MiB the deployment declares, under
+// The defaults' worst case fits the 352 MiB the deployment declares, under
 // the soft limit; it would not fit the 128 MiB of before. Limits whose worst
 // case is over the container's memory stop the start.
 func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
@@ -170,7 +169,7 @@ func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Fits(336 << 20); err != nil {
+	if err := c.Fits(352 << 20); err != nil {
 		t.Fatal(err)
 	}
 	// The second review's bounds (session control window, streams a
@@ -182,16 +181,16 @@ func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "\nmemory: 336m\n") {
-		t.Fatal("deployments.yml does not declare memory: 336m")
+	if !strings.Contains(string(raw), "\nmemory: 352m\n") {
+		t.Fatal("deployments.yml does not declare memory: 352m")
 	}
 	t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "1024")
 	t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "1024")
 	if c, err = Load(); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Fits(336 << 20); err == nil {
-		t.Fatalf("a worst case of %d MiB fits 336 MiB", c.Budget()>>20)
+	if err := c.Fits(352 << 20); err == nil {
+		t.Fatalf("a worst case of %d MiB fits 352 MiB", c.Budget()>>20)
 	}
 }
 
@@ -207,6 +206,26 @@ func TestTheRemovedClientAddressSettingStopsTheStart(t *testing.T) {
 	}
 }
 
+// Without a table the ingress starts (qits-5263): the certificates state
+// what is served. Unset and empty are both no table.
+func TestNoTableStarts(t *testing.T) {
+	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
+	for _, v := range []string{"", "  \n"} {
+		t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", v)
+		c, err := Load()
+		if err != nil || c.Table != nil {
+			t.Fatalf("%q: %v %v", v, c.Table, err)
+		}
+		if err := c.Fits(352 << 20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.Unsetenv("QITS_PUBLIC_ENDPOINT_TABLE")
+	if c, err := Load(); err != nil || c.Table != nil {
+		t.Fatalf("unset: %v %v", c.Table, err)
+	}
+}
+
 // An empty table is valid: the ingress starts and serves no host.
 func TestAnEmptyTableStarts(t *testing.T) {
 	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
@@ -217,8 +236,9 @@ func TestAnEmptyTableStarts(t *testing.T) {
 	}
 }
 
-// An access other than open or key stops the start; each issuer of a host
-// adds its keys' memory to the worst case.
+// An access other than open or key stops the start. The issuers the table
+// names add nothing to the worst case: it counts keys.MaxIssuers of them,
+// wherever they are named.
 func TestAnUnknownAccessStopsTheStartAndIssuersCount(t *testing.T) {
 	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
 	ep := func(access string) string {
@@ -244,7 +264,15 @@ func TestAnUnknownAccessStopsTheStartAndIssuersCount(t *testing.T) {
 	if c.Table.Access("nodes.public.example.org", "/join/sh/x") != "key" {
 		t.Fatal("access key not read")
 	}
-	if d := c.Budget() - plain.Budget(); d != keys.CostPerIssuer {
-		t.Fatalf("an issuer adds %d bytes to the worst case, want %d", d, keys.CostPerIssuer)
+	if d := c.Budget() - plain.Budget(); d != 0 {
+		t.Fatalf("an issuer of the table adds %d bytes to the worst case", d)
+	}
+	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", "")
+	none, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if none.Budget() != plain.Budget() || plain.Budget() < keys.MaxIssuers*keys.CostPerIssuer {
+		t.Fatalf("the worst case without a table %d, with one %d", none.Budget(), plain.Budget())
 	}
 }

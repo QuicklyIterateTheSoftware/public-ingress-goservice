@@ -42,8 +42,9 @@ type Limits struct {
 	// waits it may end one older, slow request (see take). Every request
 	// also ends by MaxDuration and by MinRate.
 	//
-	// The hosts of the endpoint table share MaxStreams, and the places in
-	// the queue, by package fair: each has a reserved part no other can take.
+	// The hosts with a session now and those of the endpoint table share
+	// MaxStreams, and the places in the queue, by package fair: each has a
+	// reserved part no other can take.
 	MaxStreams           int
 	MaxStreamsPerSession int
 	MaxStreamsPerSource  int
@@ -290,8 +291,8 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []str
 			s.perPrincipal, s.places = map[string]int{}, map[*place]bool{}
 			s.evictedFor, s.perScope = map[addrKey]time.Time{}, map[string]int{}
 			s.lastEvicted = map[string]time.Time{}
-			hosts := h.hosts()
-			s.pool, s.waiting = fair.New(maxAll, hosts), fair.New(maxAll, hosts)
+			hosts := h.hostSet()
+			s.pool, s.waiting = fair.Shared(maxAll, hosts), fair.Shared(maxAll, hosts)
 		}
 		if fits() {
 			pl := taken()

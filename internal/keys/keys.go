@@ -38,6 +38,11 @@ const (
 	// slot) and four keys, rounded up (config.Budget;
 	// TestAFullIssuerFitsItsCost measures it).
 	CostPerIssuer = 1 << 20
+	// MaxIssuers is how many (host, issuer) pairs are held at once, over all
+	// hosts (Admit): the certificates name the issuers now, not a fixed
+	// table, so their number has a bound of its own (config.Budget counts
+	// MaxIssuers*CostPerIssuer).
+	MaxIssuers = 16
 )
 
 // enc decodes strictly: a part with non-zero padding bits is malformed, so
@@ -92,8 +97,8 @@ type Ended struct {
 }
 
 // Store holds what the issuers sent: their public keys and the key ids they
-// ended, per host and issuer. It is bounded per issuer; the issuers are the
-// endpoint table's, a fixed list, and package register lets no other send.
+// ended, per host and issuer. It is bounded per issuer, and to MaxIssuers
+// issuers: package register lets only an issuer that Admit took send.
 // Safe for concurrent use.
 type Store struct {
 	mu      sync.RWMutex
@@ -104,6 +109,85 @@ type issuer struct {
 	keys  []ed25519.PublicKey // as the last issuer-keys line sent them
 	kids  []string
 	ended endedSet
+	// until is the NotAfter of the issuer's latest certificate that names
+	// it an issuer (Admit): from then on nothing of it verifies, and its
+	// place is free. Zero: no end (an issuer that Admit never saw).
+	until time.Time
+}
+
+// over tells whether the issuer's last certificate has ended at now.
+func (is *issuer) over(now time.Time) bool { return !is.until.IsZero() && !now.Before(is.until) }
+
+// Admit makes at an issuer whose certificate ends at until, and tells
+// whether it may send: it is held already, or fewer than MaxIssuers are. An
+// issuer whose last certificate ended is forgotten first, so its place is
+// free. until only grows: a session of an older certificate does not end what
+// a newer one allows.
+func (s *Store) Admit(at Issuer, until, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked(now)
+	is := s.issuers[at]
+	if is == nil {
+		if len(s.issuers) >= MaxIssuers {
+			return false
+		}
+		is = s.issuer(at)
+		is.until = until
+	}
+	if until.After(is.until) {
+		is.until = until
+	}
+	return true
+}
+
+// Extend lets what at sent live until until, if at is held: a session of a
+// newer certificate that names it an issuer keeps its keys, whether or not
+// it sends them again.
+func (s *Store) Extend(at Issuer, until time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if is := s.issuers[at]; is != nil && until.After(is.until) && !is.until.IsZero() {
+		is.until = until
+	}
+}
+
+// Forget drops everything at sent: its keys stop verifying at once.
+func (s *Store) Forget(at Issuer) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.issuers, at)
+}
+
+// Issuers is how many issuers are held whose last certificate has not
+// ended at now.
+func (s *Store) Issuers(now time.Time) int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked(now)
+	return len(s.issuers)
+}
+
+// pruneLocked forgets the issuers whose last certificate ended. The caller
+// holds mu.
+func (s *Store) pruneLocked(now time.Time) {
+	for at, is := range s.issuers {
+		if is.over(now) {
+			delete(s.issuers, at)
+		}
+	}
 }
 
 func (s *Store) issuer(at Issuer) *issuer {
@@ -167,7 +251,7 @@ func (s *Store) Valid(host, key string, now time.Time) bool {
 	var found []candidate
 	s.mu.RLock()
 	for at, is := range s.issuers {
-		if at.Host != host {
+		if at.Host != host || is.over(now) {
 			continue
 		}
 		for i, kid := range is.kids {

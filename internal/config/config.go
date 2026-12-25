@@ -1,8 +1,9 @@
 // Package config reads the service's settings from the environment.
 //
 // public-ingress makes no call of its own (qits-3523): everything it needs to
-// decide comes in its environment at deploy time. A missing or broken value
-// stops the start.
+// decide comes in its environment at deploy time, or in the workload
+// certificates of the services that register (qits-5263). A missing required
+// value or a broken one stops the start; the endpoint table is optional.
 package config
 
 import (
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/grants"
 	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 )
 
@@ -46,8 +48,10 @@ type Config struct {
 	// forwarded headers and redirects name it.
 	PublicPort string
 	// Table is the endpoint table (QITS_PUBLIC_ENDPOINT_TABLE, JSON), handed
-	// over by the deployer: the hosts served and their endpoints. Required;
-	// a table with no hosts is valid.
+	// over by the deployer: hosts and their endpoints for the services whose
+	// certificate states nothing (qits-5263). Optional: missing or empty is
+	// nil, no table; one that is there is parsed and checked as before, and
+	// a broken one stops the start. A table with no hosts is valid.
 	Table *claims.Table
 	// Anchors are the platform's trust anchors (QITS_TRUST_ANCHORS, PEM CA
 	// certificates, injected by the deployer), and only those: a claiming
@@ -183,8 +187,10 @@ func Load() (Config, error) {
 	if n, err := strconv.ParseUint(c.PublicPort, 10, 16); err != nil || n == 0 || strconv.FormatUint(n, 10) != c.PublicPort {
 		return c, fmt.Errorf("QITS_PUBLIC_PORT: %q is not a port", c.PublicPort)
 	}
-	if c.Table, err = claims.Parse(os.Getenv("QITS_PUBLIC_ENDPOINT_TABLE")); err != nil {
-		return c, err
+	if raw := os.Getenv("QITS_PUBLIC_ENDPOINT_TABLE"); strings.TrimSpace(raw) != "" {
+		if c.Table, err = claims.Parse(raw); err != nil {
+			return c, err
+		}
 	}
 	if c.Anchors, err = Anchors(os.Getenv("QITS_TRUST_ANCHORS")); err != nil {
 		return c, err
@@ -432,8 +438,12 @@ func positiveAtMost(name string, def, max int) (int, error) {
 //     smallbody.go), beyond its connection: 8 KiB of it, the HTTP/2 stream
 //     and the goroutine; 256 at once measured 42 KiB each, 48 KiB;
 //   - the answer to op status (register, status.go), made for one session at a
-//     time: 1 MiB measured for 3200 endpoints, more than the 128 KiB of one
-//     environment variable can declare, 2 MiB;
+//     time: 1 MiB measured for 3200 endpoints. The table holds at most what
+//     the 128 KiB of one environment variable can declare, and the
+//     certificates state at most 32 paths each, for 128 sessions and 128
+//     remembered applications: 9 200 entries, 4 MiB;
+//   - a certificate's statement (package grants), for each session and each
+//     of the 128 remembered applications: 8 KiB; a conflict, 1 KiB;
 //   - the process itself: runtime, code, endpoint table, certificates, 24 MiB.
 //
 // ClientMaxRequestsPerSession is the most forwarded requests per session
@@ -441,21 +451,24 @@ func positiveAtMost(name string, def, max int) (int, error) {
 const ClientMaxRequestsPerSession = 16
 
 const (
-	costHandshake    = 80 << 10
-	costPending      = 80 << 10
-	costCheck        = 100 << 10
-	costConnection   = 150 << 10
-	costSession      = 430 << 10
-	costRequest      = 470 << 10
-	costLeftOpen     = 256 << 10
-	costHeld         = 64 << 10
-	costBase         = 24 << 20
-	costSmallBody    = 48 << 10 // see proxy, smallbody.go
-	smallBodies      = 256
-	costStatus       = 2 << 20
-	costRates        = 8 << 20 // the per-address request rates: 30 000 buckets of about 260 bytes (proxy)
-	costRefusedKeys  = 4 << 20 // the refused download keys per address and host: 16 384 buckets of about 200 bytes (proxy, keyed.go)
-	MemoryLimitShare = 85      // percent of the container's memory for the Go heap's soft limit
+	costHandshake   = 80 << 10
+	costPending     = 80 << 10
+	costCheck       = 100 << 10
+	costConnection  = 150 << 10
+	costSession     = 430 << 10
+	costRequest     = 470 << 10
+	costLeftOpen    = 256 << 10
+	costHeld        = 64 << 10
+	costBase        = 24 << 20
+	costSmallBody   = 48 << 10 // see proxy, smallbody.go
+	smallBodies     = 256
+	costStatus      = 4 << 20
+	costRates       = 8 << 20 // the per-address request rates: 30 000 buckets of about 260 bytes (proxy)
+	costRefusedKeys = 4 << 20 // the refused download keys per address and host: 16 384 buckets of about 200 bytes (proxy, keyed.go)
+	// costStatements: one certificate's statement per session and per
+	// remembered (host, application), and the conflicts (package grants).
+	costStatements   = grants.MaxRemembered*grants.CostStatement + grants.MaxConflicts*grants.CostConflict
+	MemoryLimitShare = 85 // percent of the container's memory for the Go heap's soft limit
 )
 
 // Budget is the worst case the limits allow, in bytes. With the defaults:
@@ -474,23 +487,27 @@ const (
 //	request rates                8 MiB
 //	refused keys                 4 MiB
 //	256 bodies      ×  48 KiB   12 MiB
-//	one status                   2 MiB
-//	total                      ~277 MiB
-//	each issuer of a host    +   1 MiB  (keys.CostPerIssuer: 4096 ended
-//	                                     key ids it may send)
+//	one status                   4 MiB
+//	128 statements  ×   8 KiB    1 MiB  (one per session)
+//	128 remembered  ×   8 KiB    1 MiB
+//	256 conflicts   ×   1 KiB    0.3 MiB
+//	 16 issuers     ×   1 MiB   16 MiB  (keys.MaxIssuers, keys.CostPerIssuer:
+//	                                     4096 ended key ids each)
+//	total                      ~297 MiB
 //
-// The soft limit is 85 % of the container's memory: 285 MiB of the 336 MiB
-// the deployment declares, so the worst case leaves 12 MiB for the
-// collector inside the limit and 50 MiB outside it.
+// The soft limit is 85 % of the container's memory: 299 MiB of the 352 MiB
+// the deployment declares, so the worst case leaves 2 MiB for the
+// collector inside the limit and 55 MiB outside it.
 //
-// The number of hosts does not change it: they share each limit (package
-// fair), no limit is per host. The issuers do: what each issuer of a host
-// sends is held for it alone (package keys), and the table names them.
+// Neither the number of hosts nor the table changes it: the hosts share each
+// limit (package fair), no limit is per host, and the issuers, which the
+// certificates name now, are at most keys.MaxIssuers.
 func (c Config) Budget() int64 {
 	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending + int64(max(c.MaxPending/2, 1))*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +
 		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen+costHeld) + costBase + costRates +
-		costRefusedKeys + smallBodies*costSmallBody + costStatus + int64(c.Table.Issuers())*keys.CostPerIssuer
+		costRefusedKeys + smallBodies*costSmallBody + costStatus + int64(c.MaxSessions)*grants.CostStatement + costStatements +
+		keys.MaxIssuers*keys.CostPerIssuer
 }
 
 // Fits refuses limits whose worst case does not fit the soft memory limit

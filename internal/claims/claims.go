@@ -4,6 +4,12 @@
 // hands it over at deploy time in QITS_PUBLIC_ENDPOINT_TABLE, as it hands over
 // the certificate. public-ingress fetches nothing: a new table comes with a
 // new task (qits-3523).
+//
+// The table is optional and only a fallback (qits-5263): a service whose
+// workload certificate states what it may publish (package grants) is judged
+// by its certificate alone, so a new path needs no new table and no new task.
+// The table decides for a service whose certificate states nothing. Without
+// a table (nil) every method answers as for a table without hosts.
 package claims
 
 import (
@@ -116,10 +122,12 @@ func isPlatformCookie(name string) bool {
 
 // Parse reads the table the deployer handed over. An empty or broken table,
 // an unknown field or another version is an error: the service refuses to
-// start rather than serve a guess. A table with no hosts is valid.
+// start rather than serve a guess. A table with no hosts is valid. (A
+// missing or empty QITS_PUBLIC_ENDPOINT_TABLE is no table, and config does
+// not call Parse for it.)
 func Parse(raw string) (*Table, error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, errors.New("claims: QITS_PUBLIC_ENDPOINT_TABLE is empty; the deployer hands it over")
+		return nil, errors.New("claims: the endpoint table is empty")
 	}
 	var t Table
 	// This decoder also refuses a field that comes twice or in another case.
@@ -321,7 +329,8 @@ func (t *Table) IsIssuer(host, principal string) bool {
 }
 
 // Issuers is how many (host, issuer) pairs the table names, each counted
-// once: each holds keys and ended key ids of its own (package keys).
+// once. Each holds keys and ended key ids of its own (package keys), among
+// the keys.MaxIssuers held at once.
 func (t *Table) Issuers() int {
 	if t == nil {
 		return 0

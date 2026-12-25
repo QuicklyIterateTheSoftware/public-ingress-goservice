@@ -190,7 +190,7 @@ func base64url(v string) bool {
 // does not declare (claims.MaxCookies: the declared names bound what the
 // public host can hold in a browser's jar).
 func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []string {
-	declared := h.declared(a.host, a.prefix)
+	declared := h.declared(sess, a.host, a.prefix)
 	var out []string
 	refused := ""
 	browser := a.browser
@@ -251,12 +251,15 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 	return out
 }
 
-// declared are the cookie names the endpoint table gives prefix on host.
-func (h *Handler) declared(host, prefix string) []string {
-	if h.Table == nil {
-		return nil
+// declared are the cookie names of prefix on host for the session that gets
+// the request: its certificate's for the claimed prefix when it states
+// anything (qits-5263), else the endpoint table's.
+func (h *Handler) declared(sess *routing.Session, host, prefix string) []string {
+	if sess != nil && sess.Stated {
+		p, _ := sess.StatedPath(prefix)
+		return p.Cookies
 	}
-	return h.Table().Cookies(host, prefix)
+	return h.table().Cookies(host, prefix)
 }
 
 // newSecret is 16 random bytes and their MAC for host under the signing key.
@@ -291,14 +294,14 @@ func strictCookie(c *http.Cookie) bool {
 // and maxRequestCookieBytes (the rest is dropped, the request still goes).
 // Pairs are split at ";" and trimmed of SP and HTAB only, as a browser
 // does; the marker is matched on the raw name. "" when none is left.
-func (h *Handler) requestCookies(lines []string, host, prefix string, now time.Time) string {
+func (h *Handler) requestCookies(lines []string, sess *routing.Session, host, prefix string, now time.Time) string {
 	browser, _ := h.browserSecret(lines, host)
 	if browser == "" {
 		return ""
 	}
 	marker := cookieMarker(prefix)
 	keys := h.keys()
-	declared := h.declared(host, prefix)
+	declared := h.declared(sess, host, prefix)
 	// A name that comes more than once passes not at all: another host may
 	// have planted one of them, and which comes first is its choice.
 	type pair struct{ name, value string }

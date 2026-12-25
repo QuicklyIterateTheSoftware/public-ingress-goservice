@@ -1,7 +1,11 @@
 // Package register serves the claiming services (contract C3), as qits-public
 // does, with one difference: a session belongs to the host that its TLS
-// connection named (SNI), and registers only what the endpoint table gives its
-// application on that host. A service
+// connection named (SNI), and registers only what it may publish on that
+// host. That comes from its workload certificate when the certificate states
+// anything (qits-5263: URI names urn:qits:public:<host><path>?access=...,
+// package publicgrant), and else from the endpoint table, as before. A
+// certificate that states something broken, or for another host, grants
+// nothing and never falls back to the table. A service
 // reaches public-ingress at its public name through the internet, on the public
 // port, with ALPN public-ingress/1 and its workload certificate (qits-3523); the
 // front listener (package server) checks the certificate against the
@@ -37,6 +41,8 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/bounded"
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
+	"qits.wohlben.eu/public-ingress-goservice/internal/grants"
+	"qits.wohlben.eu/public-ingress-goservice/internal/hosts"
 	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
@@ -84,9 +90,20 @@ const (
 type Server struct {
 	Registry *routing.Registry
 	// Table is the endpoint table in force, the one the deployer handed
-	// over. The Registry checks claims against it; here it names the reason
-	// of a refusal, and its hosts share the sessions and the streams.
+	// over, nil without one. The Registry checks the claims of a session
+	// whose certificate states nothing against it; here it names the reason
+	// of such a refusal.
 	Table *claims.Table
+	// Served is the host a registration's server name names, if it is
+	// served (hosts.Served.Host); nil serves the table's hosts.
+	Served func(serverName string) (string, bool)
+	// Hosts are the hosts that share the sessions and the streams (package
+	// fair); nil: the table's.
+	Hosts *fair.Hosts
+	// Grants holds the certificates' statements of the live sessions, what
+	// is remembered of them and the conflicts (package grants). Nil knows
+	// no statement: who may hold a session then is the table's alone.
+	Grants *grants.Book
 	// TaskID names this public-ingress task in `claimed`.
 	TaskID string
 	// Keys holds what the issuers sent, per host and issuer, for the
@@ -368,6 +385,9 @@ const (
 	// CertificateExpired ends a session at its certificate's NotAfter, and
 	// refuses a claim from drainLead before it.
 	CertificateExpired = "certificate-expired"
+	// IssuersFull refuses an issuer line of an issuer that is not held
+	// while keys.MaxIssuers others are (a strike).
+	IssuersFull = "issuers-full"
 )
 
 // The life of a session against its certificate's (from NotBefore to
@@ -430,19 +450,56 @@ func (s *Server) maxPerPrincipal() int {
 	return 16
 }
 
-// share is whose part of the sessions principal uses on host: the host's when
-// the table gives principal something there, else nobody's (""). So sessions
-// that can claim nothing never fill a project's part.
-func (s *Server) share(host, principal string) string {
-	if s.Table.Declares(host, principal) {
-		return host
+// mayHold tells whether sess may hold a session on its host: its certificate
+// grants paths there, or, for one that states nothing, the table declares
+// its application there.
+func (s *Server) mayHold(sess *routing.Session) bool {
+	if s.Grants != nil {
+		return s.Grants.MayHold(sess)
+	}
+	if sess.Stated {
+		return sess.Grant.Host == sess.Host && !sess.Grant.Empty()
+	}
+	return s.Table.Declares(sess.Host, sess.Principal)
+}
+
+// isIssuer tells whether sess may send issuer lines for its host.
+func (s *Server) isIssuer(sess *routing.Session) bool {
+	if s.Grants != nil {
+		return s.Grants.IsIssuer(sess)
+	}
+	return !sess.Stated && s.Table.IsIssuer(sess.Host, sess.Principal)
+}
+
+// host is the served host that a registration's server name names.
+func (s *Server) host(serverName string) (string, bool) {
+	if s.Served != nil {
+		return s.Served(serverName)
+	}
+	return (&hosts.Served{Table: s.Table}).Host(serverName)
+}
+
+// hostSet are the hosts that share the limits.
+func (s *Server) hostSet() *fair.Hosts {
+	if s.Hosts != nil {
+		return s.Hosts
+	}
+	return fair.NewHosts(s.Table.Names()...)
+}
+
+// share is whose part of the sessions sess uses: its host's when it may
+// hold a session there, else nobody's (""). So sessions that can claim
+// nothing never fill a project's part.
+func (s *Server) share(sess *routing.Session) string {
+	if s.mayHold(sess) {
+		return sess.Host
 	}
 	return ""
 }
 
-// reserve takes a session place for principal on host, or names the cap that
-// is full.
-func (s *Server) reserve(host, principal string) string {
+// reserve takes a session place for sess, or names the cap that is full.
+func (s *Server) reserve(sess *routing.Session) string {
+	principal := sess.Principal
 	maxAll, maxOne := s.MaxSessions, s.maxPerPrincipal()
 	if maxAll <= 0 {
 		maxAll = 128
@@ -450,9 +507,9 @@ func (s *Server) reserve(host, principal string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pool == nil {
-		s.pool = fair.New(maxAll, s.Table.Names())
+		s.pool = fair.Shared(maxAll, s.hostSet())
 	}
-	if !s.pool.Room(s.share(host, principal)) {
+	if !s.pool.Room(s.share(sess)) {
 		return TooManySessions
 	}
 	if s.held[principal] >= maxOne {
@@ -462,14 +519,15 @@ func (s *Server) reserve(host, principal string) string {
 		s.held = map[string]int{}
 	}
 	s.held[principal]++
-	s.pool.Take(s.share(host, principal), 1)
+	s.pool.Take(s.share(sess), 1)
 	return ""
 }
 
-func (s *Server) unreserve(host, principal string) {
+func (s *Server) unreserve(sess *routing.Session) {
+	principal := sess.Principal
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pool.Give(s.share(host, principal))
+	s.pool.Give(s.share(sess))
 	if s.held[principal]--; s.held[principal] <= 0 {
 		delete(s.held, principal)
 	}
@@ -534,10 +592,10 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = tc.Close()
 		return
 	}
-	// The front lets only hosts of the table in; here it is checked again,
-	// since everything below rests on it.
-	host := claims.NormalHost(state.ServerName)
-	if s.Table.Endpoints(host) == nil {
+	// The front lets only served hosts in; here it is checked again, since
+	// everything below rests on it.
+	host, served := s.host(state.ServerName)
+	if !served {
 		_ = tc.Close()
 		return
 	}
@@ -564,7 +622,26 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = tc.Close()
 		return
 	}
-	if reason := s.reserve(host, principal); reason != "" {
+	// What the certificate states it may publish (qits-5263). A statement
+	// that grants nothing is no fallback to the table: the session may hold
+	// nothing then.
+	grant, stated, statementErr := grants.Statement(leaf.URIs, host, hosts.Domain(host))
+	sess := &routing.Session{
+		ID:        fmt.Sprintf("%s#%d", principal, s.ids.Add(1)),
+		Host:      host,
+		Principal: principal,
+		Serial:    serial,
+		Stated:    stated,
+		Grant:     grant,
+		NotBefore: leaf.NotBefore,
+		NotAfter:  leaf.NotAfter,
+	}
+	if statementErr != nil && s.rare("statement\x00"+principal) {
+		s.log().Warn("the certificate states what the service may publish, but the statement grants nothing; the table is not asked",
+			"event", "refused", "reason", "bad-statement", "host", host, "principal", principal, "serial", serial,
+			"detail", short(statementErr.Error()))
+	}
+	if reason := s.reserve(sess); reason != "" {
 		if !s.rare(reason + "\x00" + principal) {
 			_ = tc.Close()
 			return
@@ -581,7 +658,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = tc.Close()
 		return
 	}
-	defer s.unreserve(host, principal)
+	defer s.unreserve(sess)
 
 	g := newGuard(tc)
 	ys, err := yamux.Server(g, s.yamuxConfig())
@@ -605,21 +682,15 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		}
 	}()
 
-	sess := &routing.Session{
-		ID:        fmt.Sprintf("%s#%d", principal, s.ids.Add(1)),
-		Host:      host,
-		Principal: principal,
-		Serial:    serial,
-		Open: func() (net.Conn, error) {
-			if !s.streamRoom(ys, host, principal) {
-				return nil, routing.ErrStreamsFull
-			}
-			st, err := ys.OpenStream()
-			if err != nil {
-				return nil, err
-			}
-			return st, nil
-		},
+	sess.Open = func() (net.Conn, error) {
+		if !s.streamRoom(ys, host, principal) {
+			return nil, routing.ErrStreamsFull
+		}
+		st, err := ys.OpenStream()
+		if err != nil {
+			return nil, err
+		}
+		return st, nil
 	}
 	sess.SetLabel(routing.Label{Instance: "serial:" + serial})
 	opened := time.Now()
@@ -635,8 +706,10 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	}
 	s.conns[sess] = c
 	s.mu.Unlock()
+	s.Grants.Join(sess)
 	defer func() {
 		s.Registry.Remove(sess)
+		s.Grants.Leave(sess)
 		s.mu.Lock()
 		delete(s.conns, sess)
 		s.mu.Unlock()
@@ -777,17 +850,20 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 }
 
 // issuerLine takes an issuer-keys or ended line (qits-5197). Only an issuer
-// that the table names for the session's own host sends them, and only
-// after its session's first granted claim; any other is a strike and
-// ignored, as is a malformed line, which changes nothing. An accepted line
-// is no strike. What it sends counts on the session's host only. An issuer
+// of the session's own host sends them (its certificate says
+// urn:qits:public-issuer:<host>, or for a certificate that states nothing
+// the table names it), and only after its session's first granted claim;
+// any other is a strike and ignored, as is a malformed line, which changes
+// nothing, and the line of a new issuer when keys.MaxIssuers are held
+// (issuers-full). An accepted line is no strike. What it sends counts on the
+// session's host only. An issuer
 // sends its ended backlog first and issuer-keys after it: a key verifies
 // only from the issuer-keys line on, so after a restart of public-ingress no
 // used key verifies.
 func (s *Server) issuerLine(c *conn, m Message) {
 	sess := c.session
 	switch {
-	case !s.Table.IsIssuer(sess.Host, sess.Principal) || s.Keys == nil:
+	case s.Keys == nil || !s.isIssuer(sess):
 		s.issuerLineRefused(c, m.Op, "not-issuer")
 		return
 	case !c.granted.Load():
@@ -811,6 +887,10 @@ func (s *Server) issuerLine(c *conn, m Message) {
 			pubs = append(pubs, pub)
 			kids = append(kids, keys.Kid(pub))
 		}
+		if !s.Keys.Admit(at, sess.NotAfter, time.Now()) {
+			s.issuerLineRefused(c, m.Op, "full")
+			return
+		}
 		s.Keys.SetKeys(at, pubs)
 		if c.logs() {
 			s.log().Info("an issuer sent its public keys", "event", "issuer-keys", "session", sess.ID, "host", sess.Host,
@@ -830,14 +910,23 @@ func (s *Server) issuerLine(c *conn, m Message) {
 		}
 		ended = append(ended, keys.Ended{ID: e.ID, Until: time.Unix(e.Until, 0)})
 	}
+	if !s.Keys.Admit(at, sess.NotAfter, time.Now()) {
+		s.issuerLineRefused(c, m.Op, "full")
+		return
+	}
 	s.Keys.End(at, ended, time.Now())
 }
 
 // issuerLineRefused counts an issuer line that was not taken as a strike.
+// why "full" is the reason IssuersFull.
 func (s *Server) issuerLineRefused(c *conn, op, why string) {
 	c.strikes++
+	reason := "issuer-line-" + why
+	if why == "full" {
+		reason = IssuersFull
+	}
 	if c.logs() {
-		s.log().Warn("ignored an issuer line", "event", "refused", "reason", "issuer-line-"+why, "op", op,
+		s.log().Warn("ignored an issuer line", "event", "refused", "reason", reason, "op", op,
 			"session", c.session.ID, "host", c.session.Host, "principal", c.session.Principal, "serial", c.session.Serial)
 	}
 }
@@ -865,9 +954,10 @@ func (s *Server) claim(c *conn, m Message) bool {
 		label.Instance = m.Instance
 	}
 	sess.SetLabel(label)
-	if !s.Table.Declares(sess.Host, sess.Principal) {
+	if !s.mayHold(sess) {
 		// An application with no path on this host holds no session here,
-		// whatever it has on another.
+		// whatever it has on another; nor does one whose certificate's
+		// statement grants nothing.
 		s.refuse(c, routing.NotDeclared, firstOr(m.Prefixes))
 		return false
 	}
@@ -898,11 +988,14 @@ func (s *Server) claim(c *conn, m Message) bool {
 			// A draining session claims nothing.
 			return true
 		}
-		if reason == routing.NotDeclared {
+		if reason == routing.NotDeclared && !sess.Stated {
 			// Say held-by-other when the table gives the prefix to another.
 			if r, p := s.check(sess.Host, sess.Principal, prefixes); r != "" {
 				reason, refused = r, p
 			}
+		}
+		if reason == routing.HeldByOther {
+			s.conflict(sess, refused)
 		}
 		return s.refuse(c, reason, refused)
 	}
@@ -911,6 +1004,7 @@ func (s *Server) claim(c *conn, m Message) bool {
 	if c.granted.Load() {
 		c.strikes++
 	}
+	s.Grants.Granted(sess, prefixes)
 	// Only a change of the prefixes (a session's first claim included) or
 	// of the certificate is a new claim: logged as registered, unless the
 	// same certificate already logged the same prefixes (a task that
@@ -925,7 +1019,7 @@ func (s *Server) claim(c *conn, m Message) bool {
 		if s.newClaim(sess.Principal, sess.Serial, held) {
 			s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
 				"host", sess.Host, "principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
-				"version", label.Version, "prefixes", strings.Join(prefixes, ","))
+				"version", label.Version, "prefixes", strings.Join(prefixes, ","), "source", sess.Source())
 		}
 		s.handOver(sess, prefixes)
 	case labels != c.label:
@@ -973,6 +1067,19 @@ func (s *Server) handOver(sess *routing.Session, prefixes []string) {
 			break
 		}
 	}
+}
+
+// conflict records that another application holds prefix on sess's host
+// (qits-5263, section 6): the holder keeps it, and the edge logs an ERROR
+// once until the conflict is over (package grants).
+func (s *Server) conflict(sess *routing.Session, prefix string) {
+	holder := s.Registry.Overlapping(sess.Host, sess.Principal, prefix)
+	if holder == "" || !s.Grants.Refused(sess, prefix, holder) {
+		return
+	}
+	s.log().Error("two applications claim the same path; the holder keeps it, the claimant is refused (logged once until it is over)",
+		"event", "conflict", "host", sess.Host, "path", prefix, "holder", holder, "claimant", sess.Principal,
+		"session", sess.ID, "serial", sess.Serial, "source", sess.Source())
 }
 
 func firstOr(prefixes []string) string {
@@ -1086,7 +1193,7 @@ func (s *Server) streamRoom(ys *yamux.Session, host, principal string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pool, own := fair.New(maxAll, s.Table.Names()), 0
+	pool, own := fair.New(maxAll, s.hostSet().List()), 0
 	for _, c := range s.conns {
 		n := max(0, c.yamux.NumStreams()-1)
 		pool.Take(c.session.Host, n)

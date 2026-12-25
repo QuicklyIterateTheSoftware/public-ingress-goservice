@@ -97,3 +97,44 @@ func TestYields(t *testing.T) {
 		t.Error("c holds 3 and b 2: after the exchange b could take it back")
 	}
 }
+
+// A shared pool follows its set: a host that joins has its reserved part from
+// the next call on, one that leaves keeps what it holds but has none reserved.
+func TestASharedPoolFollowsItsHosts(t *testing.T) {
+	set := NewHosts("a")
+	p := Shared(8, set)
+	for range 8 {
+		if !p.Room("a") {
+			t.Fatalf("a alone: no room at %d", p.Running())
+		}
+		p.Take("a", 1)
+	}
+	// b joins: its 2 of the reserved half are free as soon as a gives places back.
+	set.Set([]string{"a", "b"})
+	if p.Room("b") {
+		t.Fatal("room for b while every place is taken")
+	}
+	p.Give("a")
+	p.Give("a")
+	if p.Room("a") {
+		t.Error("a took b's reserved part")
+	}
+	if !p.Room("b") {
+		t.Error("b finds no reserved place")
+	}
+	if !p.Over("a") || p.Below("a") {
+		t.Errorf("a holds %d, over %v", p.Used("a"), p.Over("a"))
+	}
+	// b leaves: nothing is reserved for it, a may take everything again.
+	set.Set([]string{"a"})
+	if !p.Room("a") || p.Below("b") {
+		t.Error("a leaving set kept a reserved part")
+	}
+	if !set.Has("a") || set.Has("b") || len(set.List()) != 1 {
+		t.Errorf("the set %v", set.List())
+	}
+	var none *Hosts
+	if none.Has("a") || none.List() != nil || !Shared(1, nil).Room("a") {
+		t.Error("a nil set")
+	}
+}

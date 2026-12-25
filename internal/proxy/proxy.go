@@ -1,7 +1,11 @@
 // Package proxy is the public listener's handler: it sends each request down
 // a stream of the session that claimed its path on its host, and answers 404
-// for a path nobody declared there. The host is the one server.OnlyHosts
-// checked, never what the request says.
+// for a path nobody declared there (401 first without a valid key). The host
+// is the one server.OnlyHosts checked, never what the request says.
+//
+// What a path's access is, and which cookies pass, comes from the session
+// that holds its route: its certificate's statement when it states anything
+// (qits-5263, package grants), else the endpoint table.
 //
 // public-ingress dials nothing for a public request: every request goes down a
 // socket a service opened.
@@ -23,6 +27,7 @@ import (
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
+	"qits.wohlben.eu/public-ingress-goservice/internal/grants"
 	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
@@ -35,9 +40,17 @@ const PrefixHeader = "X-Qits-Public-Prefix"
 // Handler is the public handler.
 type Handler struct {
 	Registry *routing.Registry
-	// Table is the endpoint table held, for the hold of a new task and the
-	// declared cookies. Its hosts share the limits (package fair).
+	// Table is the endpoint table held, nil without one: the access, the
+	// hold and the cookies of the paths of sessions whose certificate
+	// states nothing.
 	Table func() *claims.Table
+	// Grants are the certificates' statements: the access of the paths of
+	// sessions whose certificate states something, and the remembered
+	// paths that answer 503 while their service is away. Nil: none.
+	Grants *grants.Book
+	// Hosts are the hosts that share the limits (package fair): those with
+	// a session now and the table's. Nil: the table's.
+	Hosts *fair.Hosts
 	// PublicPort is the port the public sees, "8443". It is part of the
 	// forwarded Host, X-Forwarded-Host and Forwarded, and of what counts as
 	// a host's own origin in a Location. Empty or "443" is https's default,
@@ -51,7 +64,9 @@ type Handler struct {
 	keyOnce    sync.Once
 	randomKey  []byte
 	// Started is when this task started; HoldWindow after it, a request for
-	// a granted prefix with no session yet waits up to HoldMax for one.
+	// a granted prefix with no session yet waits up to HoldMax for one, and
+	// so does a request for a path nothing knows yet: after a start the edge
+	// knows no certificate's statement until its service dials again.
 	Started    time.Time
 	HoldWindow time.Duration
 	HoldMax    time.Duration
@@ -86,6 +101,9 @@ type Handler struct {
 	rateMu   sync.Mutex
 	rateLast time.Time
 	rateRest int
+
+	hostsOnce  sync.Once
+	tableHosts *fair.Hosts
 
 	failMu   sync.Mutex
 	failLast time.Time
@@ -163,7 +181,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sources := h.sources(r.RemoteAddr)
-	if !h.rates.allow(sources, host, time.Now()) {
+	if !h.rates.allowOn(sources, host, h.hostSet().Has(host), time.Now()) {
 		h.tooFast(r.RemoteAddr)
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "429 too many requests", http.StatusTooManyRequests)
@@ -175,17 +193,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "400 bad request", http.StatusBadRequest)
 		return
 	}
-	// Before the route lookup: a request without a valid key learns
-	// neither the host's table nor which service is up (keyed.go).
-	keyed, answered := h.checkKey(w, r, host, p, sources, time.Now())
+	// Nothing is answered from the route before the key check: a request
+	// without a valid key learns neither the host's paths nor which service
+	// is up (keyed.go). The route is looked up first, as the access is that
+	// of the application that holds it.
+	prefix, sess, ok := h.Registry.Pick(host, p)
+	access, known := h.access(host, p, sess)
+	if !ok && !known && h.holding() && h.hold(host, sources) {
+		// In the hold after a start the edge knows no certificate's
+		// statement: a path nothing knows waits as a declared one, and its
+		// key is checked after the wait (qits-5263, rule 7).
+		prefix, sess, ok = h.wait(r.Context(), host, p)
+		h.unhold(host, sources)
+		access, known = h.access(host, p, sess)
+	}
+	keyed, answered := h.checkKey(w, r, host, access, sources, time.Now())
 	if answered {
 		return
 	}
-	prefix, sess, ok := h.Registry.Pick(host, p)
-	if !ok && h.Table().Covers(host, p) {
-		if time.Since(h.Started) < h.HoldWindow && h.hold(host, sources) {
+	if !ok && known {
+		// Declared in the table, or remembered of a certificate: 503 while
+		// its service is away. Memory never lets a request through.
+		if h.holding() && h.hold(host, sources) {
 			prefix, sess, ok = h.wait(r.Context(), host, p)
 			h.unhold(host, sources)
+			// Whoever came holds the route now: its access decides.
+			if ok && !keyed {
+				if access, _ = h.access(host, p, sess); access != claims.AccessOpen {
+					h.refuseKey(w, sources, host, time.Now())
+					return
+				}
+			}
 		}
 		if !ok {
 			h.Stats.Unavailable()
@@ -243,7 +281,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		h.Registry.Remove(sess)
-		if prefix, sess, ok = h.Registry.Pick(host, p); !ok {
+		holder := sess.Principal
+		if prefix, sess, ok = h.Registry.Pick(host, p); !ok || sess.Principal != holder {
+			// Another application's route has another access: not
+			// forwarded on the access of this one.
 			break
 		}
 	}
@@ -346,12 +387,47 @@ func (h *Handler) retryAfter() string {
 	return "5"
 }
 
-// hosts are the hosts that share the limits.
-func (h *Handler) hosts() []string {
+// table is the endpoint table, nil without one.
+func (h *Handler) table() *claims.Table {
 	if h.Table == nil {
 		return nil
 	}
-	return h.Table().Names()
+	return h.Table()
+}
+
+// hostSet are the hosts that share the limits.
+func (h *Handler) hostSet() *fair.Hosts {
+	if h.Hosts != nil {
+		return h.Hosts
+	}
+	h.hostsOnce.Do(func() { h.tableHosts = fair.NewHosts(h.table().Names()...) })
+	return h.tableHosts
+}
+
+// holding tells whether this task is in its hold after the start.
+func (h *Handler) holding() bool { return time.Since(h.Started) < h.HoldWindow }
+
+// access is the access of path p on host (claims.AccessOpen, AccessKey or
+// AccessNone), and known tells whether anything knows the path: a session
+// holds its route, the table declares it, or a certificate's statement is
+// remembered. With a holder, sess, the access of its application decides
+// (grants.Book.Access); without one the table's, else key for a remembered
+// path, which memory never opens.
+func (h *Handler) access(host, p string, sess *routing.Session) (access string, known bool) {
+	table := h.table()
+	if sess != nil {
+		if h.Grants == nil {
+			return table.Access(host, p), true
+		}
+		return h.Grants.Access(host, p, sess.Principal), true
+	}
+	if a := table.Access(host, p); a != claims.AccessNone {
+		return a, true
+	}
+	if h.Grants.Remembered(host, p) {
+		return claims.AccessKey, true
+	}
+	return claims.AccessNone, false
 }
 
 // hold takes a place among the requests held for host, for the address of
@@ -360,7 +436,7 @@ func (h *Handler) hold(host string, sources []string) bool {
 	h.heldMu.Lock()
 	defer h.heldMu.Unlock()
 	if h.held == nil {
-		h.held, h.heldFrom = fair.New(orDefaultInt(h.MaxHeld, 64), h.hosts()), addrCounts{}
+		h.held, h.heldFrom = fair.Shared(orDefaultInt(h.MaxHeld, 64), h.hostSet()), addrCounts{}
 	}
 	if !h.held.Room(host) || !h.heldFrom.room(units(sources), host, waitingCaps(h.held.Total())) {
 		return false
@@ -493,7 +569,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix s
 			// No key reaches a service (keyed.go).
 			stripKeys(pr.Out)
 			// Only the claim's own cookies, renamed back (requestCookies).
-			if c := h.requestCookies(pr.In.Header.Values("Cookie"), host, prefix, time.Now()); c != "" {
+			if c := h.requestCookies(pr.In.Header.Values("Cookie"), sess, host, prefix, time.Now()); c != "" {
 				pr.Out.Header["Cookie"] = []string{c}
 			} else {
 				pr.Out.Header.Del("Cookie")

@@ -135,9 +135,24 @@ const (
 	MaxStreamsPerConn = 16
 )
 
+// HostFunc names the served host of a TLS server name, in lower case with no
+// trailing dot, and tells whether it is served (hosts.Served.Host).
+type HostFunc func(serverName string) (host string, ok bool)
+
+// HostList serves exactly hosts, as they are written.
+func HostList(hosts ...string) HostFunc {
+	return func(serverName string) (string, bool) {
+		name := claims.NormalHost(serverName)
+		if i := slices.Index(hosts, name); i >= 0 {
+			return hosts[i], true
+		}
+		return "", false
+	}
+}
+
 type hostKey struct{}
 
-// WithHost is ctx for a request on host, one of the endpoint table's.
+// WithHost is ctx for a request on host, one served.
 func WithHost(ctx context.Context, host string) context.Context {
 	return context.WithValue(ctx, hostKey{}, host)
 }
@@ -150,7 +165,7 @@ func HostOf(r *http.Request) string {
 
 // OnlyHosts answers 421 itself, before any routing, counting or forwarding,
 // to a request that does not name the host of its own connection: the
-// connection's server name must be one of hosts, and the request's Host
+// connection's server name must be served (hosts), and the request's Host
 // (HTTP/2: :authority) exactly that name, with no port or with port. What it
 // lets pass carries the host in its context (HostOf).
 //
@@ -160,15 +175,14 @@ func HostOf(r *http.Request) string {
 // over a connection of their own. That connection stays open: its own
 // requests go on. An HTTP/1.1 connection closes, as the rest of the
 // request is not read.
-func OnlyHosts(hosts []string, port string, counts *stats.Stats, next http.Handler) http.Handler {
+func OnlyHosts(hosts HostFunc, port string, counts *stats.Stats, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := ""
-		if r.TLS != nil {
-			host = claims.NormalHost(r.TLS.ServerName)
+		host, served := "", false
+		if r.TLS != nil && hosts != nil {
+			host, served = hosts(r.TLS.ServerName)
 		}
 		name, p, hasPort := strings.Cut(r.Host, ":")
-		at := slices.Index(hosts, host)
-		if at < 0 || name != host || hasPort && p != port {
+		if !served || name != host || hasPort && p != port {
 			counts.Misdirected()
 			SecurityHeaders(w.Header())
 			if r.ProtoMajor == 1 {
@@ -177,8 +191,8 @@ func OnlyHosts(hosts []string, port string, counts *stats.Stats, next http.Handl
 			http.Error(w, "421 the request names another host than its connection", http.StatusMisdirectedRequest)
 			return
 		}
-		// The table's own string: what is kept per host holds no copy of
-		// the client's.
-		next.ServeHTTP(w, r.WithContext(WithHost(r.Context(), hosts[at])))
+		// The served host's own string: what is kept per host holds no
+		// copy of the client's.
+		next.ServeHTTP(w, r.WithContext(WithHost(r.Context(), host)))
 	})
 }

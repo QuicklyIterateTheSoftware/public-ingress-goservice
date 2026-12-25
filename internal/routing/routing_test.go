@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"qits.wohlben.eu/qits-integrations-golib/publicgrant"
 )
 
 func TestPrefixRules(t *testing.T) {
@@ -210,4 +212,47 @@ func TestSinceSurvivesAHandOverAndEndsWithAGap(t *testing.T) {
 		r.Claim(last, []string{"/a"})
 		at(3*time.Minute, 1)
 	})
+}
+
+// A session whose certificate states anything claims exactly what it states
+// on its own host, whatever the table says; one whose statement is broken
+// (an empty grant) claims nothing. A table change never takes what a
+// certificate states.
+func TestACertificateStatementDecidesItsClaims(t *testing.T) {
+	r := NewRegistry()
+	r.SetTable(1, func(host, principal, prefix string) bool { return prefix == "/table" })
+	s := session("application:a")
+	s.Stated, s.Grant = true, publicgrant.Grant{Host: "one", Paths: []publicgrant.Path{{Path: "/cert", Access: publicgrant.AccessKey, Cookies: []string{"c"}}}}
+	if _, reason, ok := r.Claim(s, []string{"/table"}); ok || reason != NotDeclared {
+		t.Fatalf("the table's path: %v %s", ok, reason)
+	}
+	if _, _, ok := r.Claim(s, []string{"/cert"}); !ok {
+		t.Fatal("the stated path refused")
+	}
+	if p, ok := s.StatedPath("/cert"); !ok || p.Cookies[0] != "c" || s.Source() != SourceCertificate {
+		t.Errorf("StatedPath %+v %v", p, ok)
+	}
+	if lost, _ := r.SetTable(2, func(string, string, string) bool { return false }); len(lost) != 0 {
+		t.Errorf("a table change took %v", lost)
+	}
+	if prefix, holder, ok := r.Holder("one", "/cert/x"); !ok || prefix != "/cert" || holder != "application:a" {
+		t.Errorf("Holder: %s %s %v", prefix, holder, ok)
+	}
+	if got := r.Overlapping("one", "application:b", "/cert/y"); got != "application:a" {
+		t.Errorf("Overlapping: %q", got)
+	}
+	if got := r.Overlapping("one", "application:a", "/cert"); got != "" {
+		t.Errorf("Overlapping its own: %q", got)
+	}
+	broken := session("application:b")
+	broken.Stated = true
+	if _, reason, ok := r.Claim(broken, []string{"/table"}); ok || reason != NotDeclared {
+		t.Errorf("a broken statement claimed: %v %s", ok, reason)
+	}
+	// Another host's statement grants nothing here.
+	other := session("application:c")
+	other.Stated, other.Grant = true, publicgrant.Grant{Host: "two", Paths: []publicgrant.Path{{Path: "/x", Access: publicgrant.AccessOpen}}}
+	if _, _, ok := r.Claim(other, []string{"/x"}); ok {
+		t.Error("another host's statement claimed")
+	}
 }

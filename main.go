@@ -1,15 +1,20 @@
 // Command public-ingress is the platform's public ingress: it serves one host
-// per project, <project>.public.<domain>, on port 8443. It serves only the
-// endpoints of the table it was handed, and each only while its service is
-// registered: the service dials its own project's host through the internet,
-// like any outside client, registers with ALPN public-ingress/1 and its
-// workload certificate, and each public request goes down the session it
-// opened. Every other path answers 404, every other host is refused.
+// per project, <project>.public.<domain>, on port 8443: those of the
+// endpoint table, if it was handed one, and every one that its own
+// certificate's *.public.<domain> covers. It serves only the paths that a
+// service may publish, and each only while that service is registered: the
+// service dials its own project's host through the internet, like any
+// outside client, registers with ALPN public-ingress/1 and its workload
+// certificate, and each public request goes down the session it opened. The
+// certificate states what it may publish (qits-5263); for one that states
+// nothing the table decides. Every other path answers 401 without a valid
+// key and 404 with one; a host not served is refused in the handshake.
 //
 // public-ingress is on no network a private service is on, and it opens no
-// connection of its own (qits-3523): the certificate, the endpoint table and the
-// trust anchors come from the deployer at deploy time, and its logs go to
-// standard output.
+// connection of its own (qits-3523): its certificate, the trust anchors and
+// the optional endpoint table come from the deployer at deploy time, what
+// each service may publish from the certificate the service shows, and its
+// logs go to standard output.
 package main
 
 import (
@@ -30,6 +35,8 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/config"
 	"qits.wohlben.eu/public-ingress-goservice/internal/egress"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
+	"qits.wohlben.eu/public-ingress-goservice/internal/grants"
+	"qits.wohlben.eu/public-ingress-goservice/internal/hosts"
 	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/memlimit"
 	"qits.wohlben.eu/public-ingress-goservice/internal/proxy"
@@ -105,23 +112,38 @@ func run(log *slog.Logger) error {
 	started, counts := time.Now(), &stats.Stats{}
 	registry := routing.NewRegistry()
 	registry.SetTable(1, cfg.Table.Granted)
-	hosts := cfg.Table.Names()
+	tableHosts := cfg.Table.Names()
+	// The hosts served: the table's, and one label below the current
+	// certificate's *.public.<domain> (it reloads). The hosts that share the
+	// limits: those with a session now and the table's (package grants
+	// keeps the set).
+	served := &hosts.Served{Table: cfg.Table, Leaf: certs.Leaf}
+	shared := fair.NewHosts(tableHosts...)
 	// The issuers' public keys and ended key ids, per host, sent over their
 	// sessions and read by the proxy's key check (public-138).
 	issued := &keys.Store{}
-	reg := &register.Server{Registry: registry, Table: cfg.Table, TaskID: cfg.TaskID, Log: log, Keys: issued,
+	// What the certificates of the services state, and what is remembered
+	// of them (qits-5263).
+	book := &grants.Book{Table: cfg.Table, Hosts: shared, Keys: issued}
+	reg := &register.Server{Registry: registry, Table: cfg.Table, Served: served.Host, Hosts: shared, Grants: book,
+		TaskID: cfg.TaskID, Log: log, Keys: issued,
 		FirstClaimTimeout: cfg.FirstClaimTimeout, MaxSessions: cfg.MaxSessions,
 		MaxSessionsPerPrincipal: cfg.MaxSessionsPerPrincipal,
 		MaxStreams:              2 * cfg.MaxRequests, MaxStreamsPerSession: 2 * cfg.MaxRequestsPerSession,
 		MaxStreamsPerPrincipal: 2 * cfg.MaxRequestsPerPrincipal,
 		StatusPrincipal:        cfg.StatusPrincipal, Stats: counts, Started: started}
-	log.Info("the endpoint table handed over at deploy", "version", cfg.Table.Version, "hosts", hosts,
-		"requestsReservedPerHost", fair.Guarantee(cfg.MaxRequests, len(hosts)))
-	if len(hosts) > cfg.MaxRequests {
-		log.Warn("more hosts than forwarded requests at once: no host has a place of its own; raise QITS_PUBLIC_MAX_REQUESTS and the memory",
-			"hosts", len(hosts), "maxRequests", cfg.MaxRequests)
+	if cfg.Table == nil {
+		log.Info("no endpoint table handed over: the services' certificates state what they may publish",
+			"domains", hosts.Domains(certs.Leaf()))
+	} else {
+		log.Info("the endpoint table handed over at deploy, for services whose certificate states nothing", "version", cfg.Table.Version,
+			"hosts", tableHosts, "requestsReservedPerHost", fair.Guarantee(cfg.MaxRequests, len(tableHosts)))
 	}
-	for _, h := range uncovered(certs.Leaf(), hosts) {
+	if len(tableHosts) > cfg.MaxRequests {
+		log.Warn("more hosts than forwarded requests at once: no host has a place of its own; raise QITS_PUBLIC_MAX_REQUESTS and the memory",
+			"hosts", len(tableHosts), "maxRequests", cfg.MaxRequests)
+	}
+	for _, h := range uncovered(certs.Leaf(), tableHosts) {
 		log.Warn("the certificate does not cover a host of the endpoint table: its clients refuse the connection", "host", h)
 	}
 
@@ -136,6 +158,8 @@ func run(log *slog.Logger) error {
 		Registry:   registry,
 		Keys:       issued,
 		Table:      func() *claims.Table { return cfg.Table },
+		Grants:     book,
+		Hosts:      shared,
 		PublicPort: cfg.PublicPort,
 		Started:    started,
 		HoldWindow: cfg.HoldWindow,
@@ -155,9 +179,9 @@ func run(log *slog.Logger) error {
 		},
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
-	public := server.Public(cfg.PublicAddr, server.OnlyHosts(hosts, cfg.PublicPort, counts, handler), certs)
+	public := server.Public(cfg.PublicAddr, server.OnlyHosts(served.Host, cfg.PublicPort, counts, handler), certs)
 	front := &server.Front{
-		Hosts: hosts, Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
+		Hosts: served.Host, HostSet: shared, Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity:      cfg.MaxClientValidity,
 		LogLimiter:             &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
 		MaxRegistering:         cfg.MaxRegistering,

@@ -7,16 +7,23 @@
 // slash. A request path matches the longest claimed prefix on a segment
 // boundary. Sessions of one principal share a prefix, round-robin; a session
 // of another principal cannot claim a prefix that overlaps a held one.
+//
+// What a session may claim comes from one of two sources (qits-5263): its
+// workload certificate, when that states anything (Session.Stated), and the
+// endpoint table otherwise.
 package routing
 
 import (
 	"errors"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"qits.wohlben.eu/qits-integrations-golib/publicgrant"
 )
 
 // The refusal reasons of the registration API (contract C3).
@@ -104,6 +111,16 @@ type Session struct {
 	Serial string
 	// Open opens a stream to the service: one public request.
 	Open func() (net.Conn, error)
+	// Stated tells that the workload certificate states what the service
+	// may publish (package publicgrant). Then Grant alone decides its claims,
+	// its cookies and the access of its paths, and the table is never asked,
+	// not even when Grant is empty: a statement that is broken, of another
+	// host or another domain grants nothing. Neither changes after the
+	// session started.
+	Stated bool
+	Grant  publicgrant.Grant
+	// NotBefore and NotAfter are the certificate's.
+	NotBefore, NotAfter time.Time
 
 	prefixes []string
 	draining bool
@@ -117,6 +134,32 @@ type Session struct {
 	warned         atomic.Uint32
 	droppedCookies atomic.Int64
 	droppedHeaders atomic.Int64
+}
+
+// Source names where what s may claim comes from, for logs: "certificate"
+// or "table".
+func (s *Session) Source() string {
+	if s.Stated {
+		return SourceCertificate
+	}
+	return SourceTable
+}
+
+// The sources of what a session may claim.
+const (
+	SourceCertificate = "certificate"
+	SourceTable       = "table"
+)
+
+// StatedPath is the path entry of exactly prefix in s's certificate.
+func (s *Session) StatedPath(prefix string) (publicgrant.Path, bool) {
+	if !s.Stated || s.Grant.Host != s.Host {
+		return publicgrant.Path{}, false
+	}
+	if i := slices.IndexFunc(s.Grant.Paths, func(p publicgrant.Path) bool { return p.Path == prefix }); i >= 0 {
+		return s.Grant.Paths[i], true
+	}
+	return publicgrant.Path{}, false
 }
 
 // The kinds of a session's first warning.
@@ -219,10 +262,21 @@ func (r *Registry) signal() {
 	r.changed = make(chan struct{})
 }
 
+// granted tells whether s may claim prefix: its certificate's statement when
+// it states anything, else the endpoint table in force. The caller holds mu.
+func (r *Registry) granted(s *Session, prefix string) bool {
+	if s.Stated {
+		_, ok := s.StatedPath(prefix)
+		return ok
+	}
+	return r.grants != nil && r.grants(s.Host, s.Principal, prefix)
+}
+
 // Claim gives s exactly the prefixes, replacing what it held, all or none.
-// It checks each prefix against the endpoint table in force (SetTable) under the
-// same lock that installs it: a prefix the table does not grant to the
-// session's principal on the session's host is refused with NotDeclared. A
+// It checks each prefix against what s may claim (its certificate's
+// statement, else the endpoint table in force, SetTable) under the same lock
+// that installs it: a prefix not granted to the session on its host is
+// refused with NotDeclared. A
 // prefix that overlaps one a session of another principal holds on that host
 // is refused with HeldByOther. A draining
 // session claims nothing (reason "").
@@ -233,7 +287,7 @@ func (r *Registry) Claim(s *Session, prefixes []string) (refused, reason string,
 		return "", "", false
 	}
 	for _, p := range prefixes {
-		if r.grants == nil || !r.grants(s.Host, s.Principal, p) {
+		if !r.granted(s, p) {
 			return p, NotDeclared, false
 		}
 	}
@@ -331,6 +385,10 @@ func (r *Registry) unroute(s *Session) {
 func (r *Registry) revoke(granted Grants) map[*Session][]string {
 	lost := map[*Session][]string{}
 	for s := range r.sessions {
+		if s.Stated {
+			// The table does not decide what a certificate states.
+			continue
+		}
 		var keep []string
 		for _, p := range s.prefixes {
 			if granted(s.Host, s.Principal, p) {
@@ -372,6 +430,38 @@ func (r *Registry) Pick(host, path string) (prefix string, s *Session, ok bool) 
 		return c, list[i], true
 	}
 	return "", nil, false
+}
+
+// Holder is the application that holds the route of a request path on host,
+// as Pick finds it (the longest claimed prefix that covers it), without
+// taking a turn.
+func (r *Registry) Holder(host, path string) (prefix, principal string, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range Candidates(path) {
+		if list := r.routes[route{host, c}]; len(list) > 0 {
+			return c, list[0].Principal, true
+		}
+	}
+	return "", "", false
+}
+
+// Overlapping is the principal of another application than principal that
+// holds a prefix on host overlapping prefix, "" when none does.
+func (r *Registry) Overlapping(host, principal, prefix string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for held, list := range r.routes {
+		if held.host != host || !Overlaps(prefix, held.prefix) {
+			continue
+		}
+		for _, other := range list {
+			if other.Principal != principal {
+				return other.Principal
+			}
+		}
+	}
+	return ""
 }
 
 // Holders are the sessions routed on exactly prefix of host now.

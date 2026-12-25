@@ -59,8 +59,16 @@ type overflowKey struct {
 // allow takes one request to host from every key of sources (narrowest
 // first, the rate doubling per level), on the host and over all hosts, and
 // tells whether each had room; a refused request takes from none. No sources
-// (shared addresses): always. host is one of the endpoint table's.
+// (shared addresses): always. host is a served one.
 func (a *addrRates) allow(sources []string, host string, now time.Time) bool {
+	return a.allowOn(sources, host, true, now)
+}
+
+// allowOn is allow for a host that shares the limits (shares: it has a
+// session now, or is the table's) or not. The hosts that do not share them
+// (any name a stranger puts in SNI under the certificate's domain) share one
+// overflow bucket per level, so their number holds no memory.
+func (a *addrRates) allowOn(sources []string, host string, shares bool, now time.Time) bool {
 	if len(sources) == 0 {
 		return true
 	}
@@ -78,7 +86,7 @@ func (a *addrRates) allow(sources []string, host string, now time.Time) bool {
 			host  string
 			times int
 		}{{host, 1}, {"", allHosts}} {
-			b := a.bucket(addr, scope.host, i, scope.times, now)
+			b := a.bucket(addr, scope.host, shares || scope.host == "", i, scope.times, now)
 			b.refill(now)
 			if b.tokens < 1 {
 				return false
@@ -94,7 +102,7 @@ func (a *addrRates) allow(sources []string, host string, now time.Time) bool {
 
 // bucket is the bucket of addr on host, at a level, with times the rate of
 // one host. The caller holds mu.
-func (a *addrRates) bucket(addr, host string, level, times int, now time.Time) *bucket {
+func (a *addrRates) bucket(addr, host string, shares bool, level, times int, now time.Time) *bucket {
 	if b, ok := a.buckets.Get(addrKey{addr, host}); ok {
 		return b
 	}
@@ -104,6 +112,9 @@ func (a *addrRates) bucket(addr, host string, level, times int, now time.Time) *
 		return b
 	}
 	k := overflowKey{level, host}
+	if !shares {
+		k.host = "\x00"
+	}
 	if a.overflow[k] == nil {
 		a.overflow[k] = b
 	}
