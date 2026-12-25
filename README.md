@@ -2,7 +2,9 @@
 
 The platform's public ingress (qits-5007). It serves one host for each project,
 `https://<project>.public.<domain>:8443`, and on it only the paths that a service of that project
-declared, a person approved, and the service has registered. Everything else is refused.
+declared, a person approved, and the service has registered. Everything else is refused, and a path
+the table does not grant as `open` answers only to a request with a valid download key (see
+"Download keys").
 
 It deploys as the application `public-ingress` (image `qits/public-ingress`) of the project `public`.
 
@@ -27,6 +29,8 @@ The README of that commit has the measurements behind the limits. What differs h
 - The projects share the limits so that none can use up another's part.
 - The cookie signatures cover the host.
 - A 421 leaves an HTTP/2 connection open.
+- Download keys (qits-5197, in qits-public from `191345b`): the issuers are named per host, and a
+  key is valid only on the host of its issuer.
 
 ## Hosts
 
@@ -34,8 +38,8 @@ The README of that commit has the measurements behind the limits. What differs h
 |---|---|
 | TLS server name (SNI) not in the table, or none | the handshake fails: `unrecognized_name` |
 | `Host` (HTTP/2: `:authority`) is not exactly the server name, with no port or the public port | 421 |
-| a path that the table does not have on this host, another project's included | 404 |
-| a path in the table whose service is not registered | 503 with `Retry-After` |
+| a path that the table does not have on this host, another project's included | 401 without a valid key of the host, else 404 |
+| a path in the table whose service is not registered | 503 with `Retry-After` (401 first if the path is `key`) |
 
 The server name may be in upper case. The `Host` may not, nor end with a dot; browsers send neither.
 
@@ -54,7 +58,9 @@ An empty table is valid: the service starts and refuses every client.
 
 ```json
 {"version":1,"hosts":[{"host":"nodes.public.example.org","project":"nodes","endpoints":[
-  {"path":"/join","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":["state"]}]}]}
+  {"path":"/join","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":["state"]},
+  {"path":"/join/sh","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[],"access":"key"}],
+  "issuers":["application:nodes-control"]}]}
 ```
 
 The start is refused when the table is missing or breaks a rule:
@@ -64,6 +70,8 @@ The start is refused when the table is missing or breaks a rule:
 - A path has segments of `a-z 0-9 . _ -`. Reserved, with all below them: `/`, `/q`, `/.well-known`,
   `/auth`, `/idp`, `/authorize`, `/token`, `/oauth`, `/oauth2`, `/oidc`.
 - On one host no two applications overlap. On two hosts they may have the same path.
+- An endpoint's `access` is `open` or `key`; without it, `open`. A host's `issuers` are application
+  principals; without them, none.
 - An application has at most 4 different cookie names, and all endpoints together at most 31
   cookies. A browser counts the cookies of a whole domain together. Names of the platform's login
   cookies are refused.
@@ -82,7 +90,8 @@ and keeps one session.
   gives its application **on that host**. A claim is all or nothing. A service with endpoints on two
   hosts opens two sessions.
 - The session protocol is qits-public's: yamux, with JSON lines on the first stream. The service
-  sends `claim` and `release`; the ingress answers `claimed` or `refused` (`not-declared`,
+  sends `claim` and `release`, and an issuer of the host `ended` and `issuer-keys` (see "Download
+  keys"); the ingress answers `claimed` or `refused` (`not-declared`,
   `held-by-other`, `reserved`, `draining`, `certificate-expired`) and sends `goaway` when the service
   should dial again.
 - A session with no granted claim ends after 10 s, and no session outlives its certificate.
@@ -127,6 +136,72 @@ protocol name, the address and the public host (with `:8443`) have to be set.
 - Protocol upgrades and 1xx answers are not forwarded. Server-sent events are; something has to be
   sent every 60 s, and every request ends after 5 minutes.
 
+## Download keys
+
+qits-5197, carried over from qits-public (public-138): no public path is to answer a stranger. A path
+the table does not grant as `open` on its host answers only to a request that carries a valid
+download key of an issuer **of that host**. Nothing closes until a declaration says `access: key`:
+every endpoint without it is `open`.
+
+- **The key.** `qk1.<kid>.<payload>.<sig>`, unpadded base64url, 135 characters: `kid` is the first
+  8 bytes of the sha256 of the issuer's Ed25519 public key; `payload` the key id (16 bytes) and the
+  expiry (8 bytes, big-endian Unix seconds); `sig` the Ed25519 signature over
+  `qits-download-key/1\n<kid>.<payload>`. The format is `downloadkey` of qits-integrations-golib; an
+  issuer signs with it and puts the key into its join token (`<prefix><key>~<secret>`), so a key
+  alone joins nobody. The ingress checks it offline (`internal/keys`): it dials nothing to ask.
+- **Which paths.** The table gives each endpoint `"access": "open" | "key"` (absent: `open`;
+  anything else stops the start) and each host `"issuers": ["application:<name>"]` (absent: none).
+  The longest endpoint of the host covering the path decides, whether or not a session holds it:
+  `/join` may be open and `/join/sh` key. A path no endpoint of the host covers needs a key too, so a
+  stranger learns neither the host's table nor which service is up.
+- **When.** After the TLS and HTTP checks (server name, 421, 405, the address rate's 429, the 400 of
+  a non-canonical path) and before the route lookup: without a valid key a request gets neither a
+  404 nor a 503 nor a forward, and no service is asked.
+- **Where it is read**, first found wins: the header `Qits-Key`, the password of basic auth (any
+  user), the query parameter `k`. All three are removed from every request before it is forwarded,
+  open paths too: the `Qits-Key` header, an `Authorization` of the `Basic` scheme (another scheme
+  stays), every `k` pair of the query (the rest of the query goes on unchanged). A key is never
+  logged, nor is a query.
+- **The answers.** Every answer to a request with a valid key, on an open path too, carries
+  `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store`, over the service's own. A
+  wrong key on an open path is no refusal: the request goes on as without one. Every refusal (missing,
+  malformed, unknown kid, bad signature, expired, ended, an issuer of another host) gets the same `401`
+  with `Content-Type: text/plain; charset=utf-8`, the body `401 a valid key is required` and the
+  constant `WWW-Authenticate: Basic realm="qits"` (docker and curl send basic auth only after it).
+- **The limit of refusals.** 10 refused keys a minute per address and host (an IPv4 address or an
+  IPv6 /64, a token bucket with a burst of 10); past it that address's requests to that host without
+  a valid key answer `429` (`Retry-After: 6`) until the bucket refills. A valid key spends nothing and
+  still passes. An address has this allowance on each host, so a page of one project that makes its
+  visitors send wrong keys does not lock them out of another project. At most 16 384 buckets are
+  held (4 MiB), shared between the hosts like the other limits (`internal/fair`): half reserved in
+  equal parts. Past its room a host's new addresses share one bucket of that host; a bucket that is
+  full again may go, one still limited is never forgotten to make room.
+- **How the keys arrive.** Over the registration session of a principal the table names as an
+  issuer of the session's host, after the session's first granted claim, two control lines:
+  `{"op":"ended","ended":[{"id":"<22-character key id>","until":<Unix seconds>}, ...]}` (1 to 256
+  entries) and `{"op":"issuer-keys","keys":["<base64url 32-byte Ed25519 public key>", ...]}` (1 to
+  4). The client is `publicclaim` of qits-integrations-golib with `Options.Issuer`: it sends its whole
+  ended backlog first, then `issuer-keys`, then each key id as it ends (a token redeemed or revoked).
+  A public key verifies only once it came in `issuer-keys`, so after a restart of the ingress, which
+  forgets everything, no used key verifies. An accepted `issuer-keys` line replaces that issuer's
+  whole set of public keys on that host with exactly the keys in the line: a key left out stops
+  verifying at once, so an issuer withdraws a leaked signing key by rotating, and one that rotates
+  sends the old key along with the new while keys signed by the old one are still live. Per host and
+  issuer at most 4096 ended key ids are held (the nearest `until` goes first; each is dropped once
+  its `until` has passed, and an `until` in the past is ignored). The set and the ended ids stay when
+  the session ends, so keys keep verifying while the issuer dials again; a replacing line leaves the
+  ended ids alone.
+- **Per host.** What an issuer sends counts on the host of its session only. A key verifies only
+  with the public keys that an issuer of the request's host sent over a session on that host. An
+  application that is an issuer on one host and has endpoints on another is no issuer there.
+- A line from a principal that is no issuer of the session's host, before the first granted claim,
+  or malformed (bad base64, wrong length, too many entries, an `until` that is no integer) changes
+  nothing and is a strike (the ten strikes of a session); an accepted line is none. Lines `event`:
+  `issuer-keys` (with `kids`) and `refused` with `reason` `issuer-line-not-issuer`,
+  `issuer-line-before-claim` or `issuer-line-malformed`, limited per session like the other lines.
+- **Memory.** Each issuer of a host holds at most ~550 KiB (4096 ended ids), counted as 1 MiB in
+  `Budget`: the worst case grows by 1 MiB for each issuer that the table names on a host.
+
 ## Cookies
 
 Other hosts of the domain, other projects' too, can plant cookies in a browser. So no cookie passes
@@ -154,6 +229,7 @@ that the host's table does not name takes nothing of the host's part.
 | Limit | All | Reserved for a host, with 4 hosts | When a host has no place |
 |---|---|---|---|
 | Forwarded requests | 64 | 8 | wait up to 2 s, then 503 |
+| Buckets of refused download keys | 16 384 | 2 048 | new addresses of the host share one bucket |
 | Requests that wait | 64 | 8 | 503 |
 | Requests held after a start | 64 | 8 | 503 |
 | Public connections | 256 | 32 | the longest idle one of a host above its part closes |
@@ -188,8 +264,8 @@ that the host's table does not name takes nothing of the host's part.
   waiting registrations (512) are shared by client address, not by project. A workload on the same
   node as a service can delay that service's registration.
 
-**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~277 MiB. The number of
-hosts does not change it. The deployment has `memory: 336m`. The service sets the Go heap's soft limit
+**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~277 MiB, and 1 MiB for
+each issuer of download keys that the table names on a host. The number of hosts does not change it. The deployment has `memory: 336m`. The service sets the Go heap's soft limit
 to 85 % of that and refuses to start when the worst case does not fit.
 
 ## No connection out
@@ -215,8 +291,10 @@ connection logs ERROR (`egress-open`) and readiness is DOWN.
 | 8080 | `/q/health/live`, `/q/health/ready` | the container itself |
 
 It writes JSON lines to standard output, nothing else. Look for `event`: `registered`, `refused` (with
-`reason`), `handover`, `release`, `evicted`, `session-end`, `egress-open`, and every 5 minutes
-`summary` with the counts. Lines about a session have its `host`. A 404 is only counted.
+`reason`), `issuer-keys`, `handover`, `release`, `evicted`, `session-end`, `egress-open`, and every 5 minutes
+`summary` with the counts (among them `keysRefused`, the 401s for want of a valid key, and
+`keysLimited`, the 429s of the refused-key limit). Lines about a session have its `host`. A 404 and
+a 401 are only counted.
 
 ## A release
 
