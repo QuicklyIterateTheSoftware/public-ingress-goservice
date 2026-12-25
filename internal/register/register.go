@@ -16,9 +16,11 @@ package register
 
 import (
 	"bufio"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -35,6 +37,7 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/bounded"
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
+	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 )
@@ -58,7 +61,24 @@ type Message struct {
 	Instance string `json:"instance,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 	Prefix   string `json:"prefix,omitempty"`
+	// Keys are an issuer's Ed25519 public keys (op issuer-keys), base64url
+	// of 32 bytes each (qits-5197).
+	Keys []string `json:"keys,omitempty"`
+	// Ended are key ids an issuer ended (op ended).
+	Ended []EndedKey `json:"ended,omitempty"`
 }
+
+// EndedKey is one key id an issuer ended, and until when it is held.
+type EndedKey struct {
+	ID    string `json:"id"`
+	Until int64  `json:"until"`
+}
+
+// The issuer ops (qits-5197).
+const (
+	OpIssuerKeys = "issuer-keys"
+	OpEnded      = "ended"
+)
 
 // Server accepts the claiming services.
 type Server struct {
@@ -69,7 +89,11 @@ type Server struct {
 	Table *claims.Table
 	// TaskID names this public-ingress task in `claimed`.
 	TaskID string
-	Log    *slog.Logger
+	// Keys holds what the issuers sent, per host and issuer, for the
+	// proxy's key check. Kept across sessions; nil drops every issuer line
+	// (as from a non-issuer).
+	Keys *keys.Store
+	Log  *slog.Logger
 	// StatusPrincipal is the one application whose op `status` is answered
 	// (status.go); from any other it is an unknown op. Empty: nobody's.
 	// Stats has the counts of the answer, and Started is when they began.
@@ -686,6 +710,18 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	for scanner.Scan() {
 		var m Message
 		if err := json.Unmarshal(scanner.Bytes(), &m); err != nil {
+			// An issuer line of the wrong shape (an until that is no
+			// integer) is malformed: a strike, nothing changes.
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) && (m.Op == OpIssuerKeys || m.Op == OpEnded) {
+				s.issuerLineRefused(c, m.Op, "malformed")
+				if c.strikes >= maxStrikes {
+					s.log().Warn("ended a session that sent too many refused, unknown or release lines", "event", "refused",
+						"reason", ControlFlood, "session", sess.ID, "principal", sess.Principal, "serial", sess.Serial)
+					return
+				}
+				continue
+			}
 			s.log().Info("a control line is not JSON; closing the session", "session", sess.ID, "serial", sess.Serial)
 			return
 		}
@@ -711,6 +747,8 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 				}
 				return
 			}
+		case OpIssuerKeys, OpEnded:
+			s.issuerLine(c, m)
 		case "release":
 			c.strikes++
 			s.Registry.Release(sess)
@@ -735,6 +773,72 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 				"reason", ControlFlood, "session", sess.ID, "principal", sess.Principal, "serial", sess.Serial)
 			return
 		}
+	}
+}
+
+// issuerLine takes an issuer-keys or ended line (qits-5197). Only an issuer
+// that the table names for the session's own host sends them, and only
+// after its session's first granted claim; any other is a strike and
+// ignored, as is a malformed line, which changes nothing. An accepted line
+// is no strike. What it sends counts on the session's host only. An issuer
+// sends its ended backlog first and issuer-keys after it: a key verifies
+// only from the issuer-keys line on, so after a restart of public-ingress no
+// used key verifies.
+func (s *Server) issuerLine(c *conn, m Message) {
+	sess := c.session
+	switch {
+	case !s.Table.IsIssuer(sess.Host, sess.Principal) || s.Keys == nil:
+		s.issuerLineRefused(c, m.Op, "not-issuer")
+		return
+	case !c.granted.Load():
+		s.issuerLineRefused(c, m.Op, "before-claim")
+		return
+	}
+	at := keys.Issuer{Host: sess.Host, Principal: sess.Principal}
+	if m.Op == OpIssuerKeys {
+		if len(m.Keys) < 1 || len(m.Keys) > keys.MaxKeysPerLine {
+			s.issuerLineRefused(c, m.Op, "malformed")
+			return
+		}
+		pubs := make([]ed25519.PublicKey, 0, len(m.Keys))
+		kids := make([]string, 0, len(m.Keys))
+		for _, k := range m.Keys {
+			pub, ok := keys.PublicKey(k)
+			if !ok {
+				s.issuerLineRefused(c, m.Op, "malformed")
+				return
+			}
+			pubs = append(pubs, pub)
+			kids = append(kids, keys.Kid(pub))
+		}
+		s.Keys.SetKeys(at, pubs)
+		if c.logs() {
+			s.log().Info("an issuer sent its public keys", "event", "issuer-keys", "session", sess.ID, "host", sess.Host,
+				"principal", sess.Principal, "serial", sess.Serial, "kids", strings.Join(kids, ","))
+		}
+		return
+	}
+	if len(m.Ended) < 1 || len(m.Ended) > keys.MaxEndedPerLine {
+		s.issuerLineRefused(c, m.Op, "malformed")
+		return
+	}
+	ended := make([]keys.Ended, 0, len(m.Ended))
+	for _, e := range m.Ended {
+		if !keys.ValidID(e.ID) {
+			s.issuerLineRefused(c, m.Op, "malformed")
+			return
+		}
+		ended = append(ended, keys.Ended{ID: e.ID, Until: time.Unix(e.Until, 0)})
+	}
+	s.Keys.End(at, ended, time.Now())
+}
+
+// issuerLineRefused counts an issuer line that was not taken as a strike.
+func (s *Server) issuerLineRefused(c *conn, op, why string) {
+	c.strikes++
+	if c.logs() {
+		s.log().Warn("ignored an issuer line", "event", "refused", "reason", "issuer-line-"+why, "op", op,
+			"session", c.session.ID, "host", c.session.Host, "principal", c.session.Principal, "serial", c.session.Serial)
 	}
 }
 

@@ -188,7 +188,7 @@ that the host's table does not name takes nothing of the host's part.
   waiting registrations (512) are shared by client address, not by project. A workload on the same
   node as a service can delay that service's registration.
 
-**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~273 MiB. The number of
+**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~277 MiB. The number of
 hosts does not change it. The deployment has `memory: 336m`. The service sets the Go heap's soft limit
 to 85 % of that and refuses to start when the worst case does not fit.
 

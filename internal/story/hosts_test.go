@@ -82,9 +82,23 @@ func (e *env) client(sni string, h2 bool, dials *atomic.Int32) *http.Client {
 // ask sends one GET and returns the answer and what the service saw.
 func ask(t *testing.T, c *http.Client, url, host string) (*http.Response, echoed) {
 	t.Helper()
-	req, _ := http.NewRequest("GET", url, nil)
+	h := http.Header{}
 	if host != "" {
-		req.Host = host
+		h.Set("Host", host)
+	}
+	return askWith(t, c, url, h)
+}
+
+// askWith sends one GET with header ("Host" sets the request's Host).
+func askWith(t *testing.T, c *http.Client, url string, header http.Header) (*http.Response, echoed) {
+	t.Helper()
+	req, _ := http.NewRequest("GET", url, nil)
+	for k, v := range header {
+		if k == "Host" {
+			req.Host = v[0]
+			continue
+		}
+		req.Header[k] = v
 	}
 	res, err := c.Do(req)
 	if err != nil {
@@ -103,6 +117,7 @@ func TestEachHostServesItsOwnPaths(t *testing.T) {
 	e := start(t, twoHosts())
 	serveBoth(t, e)
 	_, port, _ := net.SplitHostPort(e.addr)
+	hostKeys := map[string]string{publicHost: e.key(t, publicHost), nodesHost: e.key(t, nodesHost)}
 	for _, h2 := range []bool{true, false} {
 		c := e.client("", h2, nil)
 		for _, tc := range []struct {
@@ -122,6 +137,14 @@ func TestEachHostServesItsOwnPaths(t *testing.T) {
 			{nodesHost, "/q/health/ready", 404, ""},
 		} {
 			res, got := ask(t, c, "https://"+tc.host+":"+port+tc.path, "")
+			if tc.status == 404 {
+				// Without a key of the host only 401 (public-138); with
+				// one, that nothing is there.
+				if res.StatusCode != http.StatusUnauthorized {
+					t.Errorf("%s%s without a key: %d", tc.host, tc.path, res.StatusCode)
+				}
+				res, got = askWith(t, c, "https://"+tc.host+":"+port+tc.path, http.Header{"Qits-Key": {hostKeys[tc.host]}})
+			}
 			if res.StatusCode != tc.status || got.ServedBy != tc.by || res.ProtoMajor == 2 != h2 {
 				t.Errorf("%s%s (%s): %d from %q, want %d from %q", tc.host, tc.path, res.Proto, res.StatusCode, got.ServedBy, tc.status, tc.by)
 			}

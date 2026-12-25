@@ -30,6 +30,7 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/config"
 	"qits.wohlben.eu/public-ingress-goservice/internal/egress"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
+	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/memlimit"
 	"qits.wohlben.eu/public-ingress-goservice/internal/proxy"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
@@ -105,7 +106,10 @@ func run(log *slog.Logger) error {
 	registry := routing.NewRegistry()
 	registry.SetTable(1, cfg.Table.Granted)
 	hosts := cfg.Table.Names()
-	reg := &register.Server{Registry: registry, Table: cfg.Table, TaskID: cfg.TaskID, Log: log,
+	// The issuers' public keys and ended key ids, per host, sent over their
+	// sessions and read by the proxy's key check (public-138).
+	issued := &keys.Store{}
+	reg := &register.Server{Registry: registry, Table: cfg.Table, TaskID: cfg.TaskID, Log: log, Keys: issued,
 		FirstClaimTimeout: cfg.FirstClaimTimeout, MaxSessions: cfg.MaxSessions,
 		MaxSessionsPerPrincipal: cfg.MaxSessionsPerPrincipal,
 		MaxStreams:              2 * cfg.MaxRequests, MaxStreamsPerSession: 2 * cfg.MaxRequestsPerSession,
@@ -130,6 +134,7 @@ func run(log *slog.Logger) error {
 	handler := &proxy.Handler{
 		CookieKeys: proxy.KeysFromCertificate(certs),
 		Registry:   registry,
+		Keys:       issued,
 		Table:      func() *claims.Table { return cfg.Table },
 		PublicPort: cfg.PublicPort,
 		Started:    started,

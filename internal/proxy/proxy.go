@@ -23,6 +23,7 @@ import (
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
+	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
@@ -64,15 +65,21 @@ type Handler struct {
 	// RetryAfter is the Retry-After of a 503, in seconds.
 	RetryAfter string
 	Log        *slog.Logger
+	// Keys holds the issuers' public keys and ended key ids, per host
+	// (package register fills it); a path not granted as open on a host
+	// answers only to a valid key of that host's issuers (keyed.go). Nil:
+	// no key is valid.
+	Keys *keys.Store
 	// Stats counts the answers for the summary line; nil counts nothing.
 	Stats *stats.Stats
 	// Limits bound what the forwarded requests hold (limits.go).
 	Limits
 
-	slots    slots
-	rates    addrRates
-	bodiesMu sync.Mutex
-	bodies   *fair.Pool
+	slots       slots
+	rates       addrRates
+	refusedKeys refusedRates
+	bodiesMu    sync.Mutex
+	bodies      *fair.Pool
 	// bodiesFrom counts them per address (smallbody.go).
 	bodiesFrom addrCounts
 
@@ -166,6 +173,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !canonical(r.URL) || !plainQuery(r.URL.RawQuery) {
 		h.Stats.BadRequest()
 		http.Error(w, "400 bad request", http.StatusBadRequest)
+		return
+	}
+	// Before the route lookup: a request without a valid key learns
+	// neither the host's table nor which service is up (keyed.go).
+	keyed, answered := h.checkKey(w, r, host, p, sources, time.Now())
+	if answered {
 		return
 	}
 	prefix, sess, ok := h.Registry.Pick(host, p)
@@ -302,7 +315,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer body.end()
 		r.Body = body
 	}
-	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow(), http1: r.ProtoMajor == 1}, r, host, prefix, sess, stream, &pl.prog)
+	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow(), http1: r.ProtoMajor == 1}, r, host, prefix, sess, stream, &pl.prog, keyed)
 }
 
 // open opens a stream on sess. When the session's streams are all in use it
@@ -449,7 +462,7 @@ func plainQuery(q string) bool {
 // MaxResponseHeaderBytes caps the response headers of a service.
 const MaxResponseHeaderBytes = 64 << 10
 
-func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix string, sess *routing.Session, stream net.Conn, prog *progress) {
+func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix string, sess *routing.Session, stream net.Conn, prog *progress, keyed bool) {
 	var once sync.Once
 	transport := &http.Transport{
 		// One stream, one request (contract C3).
@@ -477,6 +490,8 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix s
 			// the client chose, and its links must name the port.
 			pr.Out.Host = h.authority(host)
 			strip(pr.Out.Header)
+			// No key reaches a service (keyed.go).
+			stripKeys(pr.Out)
 			// Only the claim's own cookies, renamed back (requestCookies).
 			if c := h.requestCookies(pr.In.Header.Values("Cookie"), host, prefix, time.Now()); c != "" {
 				pr.Out.Header["Cookie"] = []string{c}
@@ -529,7 +544,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix s
 		},
 	}
 	browser, renew := h.browserSecret(r.Header.Values("Cookie"), host)
-	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess,
+	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess, keyed: keyed,
 		a: answer{host: host, port: h.port(), prefix: prefix, reqURL: r.URL, browser: browser, renew: renew}}, r)
 }
 

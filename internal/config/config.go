@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 )
 
 // Config is every setting the service reads. Load fills it from the
@@ -453,6 +454,7 @@ const (
 	smallBodies      = 256
 	costStatus       = 2 << 20
 	costRates        = 8 << 20 // the per-address request rates: 30 000 buckets of about 260 bytes (proxy)
+	costRefusedKeys  = 4 << 20 // the refused download keys per address and host: 16 384 buckets of about 200 bytes (proxy, keyed.go)
 	MemoryLimitShare = 85      // percent of the container's memory for the Go heap's soft limit
 )
 
@@ -470,20 +472,25 @@ const (
 //	 64 held        ×  64 KiB    4 MiB
 //	base                        24 MiB
 //	request rates                8 MiB
+//	refused keys                 4 MiB
 //	256 bodies      ×  48 KiB   12 MiB
 //	one status                   2 MiB
-//	total                      ~273 MiB
+//	total                      ~277 MiB
+//	each issuer of a host    +   1 MiB  (keys.CostPerIssuer: 4096 ended
+//	                                     key ids it may send)
 //
 // The soft limit is 85 % of the container's memory: 285 MiB of the 336 MiB
 // the deployment declares, so the worst case leaves 12 MiB for the
 // collector inside the limit and 50 MiB outside it.
 //
 // The number of hosts does not change it: they share each limit (package
-// fair), no limit is per host.
+// fair), no limit is per host. The issuers do: what each issuer of a host
+// sends is held for it alone (package keys), and the table names them.
 func (c Config) Budget() int64 {
 	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending + int64(max(c.MaxPending/2, 1))*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +
-		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen+costHeld) + costBase + costRates + smallBodies*costSmallBody + costStatus
+		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen+costHeld) + costBase + costRates +
+		costRefusedKeys + smallBodies*costSmallBody + costStatus + int64(c.Table.Issuers())*keys.CostPerIssuer
 }
 
 // Fits refuses limits whose worst case does not fit the soft memory limit

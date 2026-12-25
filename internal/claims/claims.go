@@ -27,7 +27,20 @@ type Endpoint struct {
 	// Cookies are the cookie names the service may set under this path;
 	// public-ingress drops every other name.
 	Cookies []string `json:"cookies"`
+	// Access is who may ask under this path (public-138, qits-5197):
+	// AccessOpen (absent) anyone, AccessKey only a request with a valid
+	// download key of an issuer of this host.
+	Access string `json:"access,omitempty"`
 }
+
+// The access of a path (Table.Access). A path no endpoint of the host covers
+// is AccessNone, which answers like AccessKey: only a key learns that
+// nothing is there.
+const (
+	AccessOpen = "open"
+	AccessKey  = "key"
+	AccessNone = "none"
+)
 
 // Host is the public host of one project, <project>.public.<domain>, and what
 // is served there.
@@ -35,6 +48,10 @@ type Host struct {
 	Host      string     `json:"host"`
 	Project   string     `json:"project"`
 	Endpoints []Endpoint `json:"endpoints"`
+	// Issuers are the principals that may send download keys' public keys
+	// and ended key ids over their sessions on this host (qits-5197);
+	// absent: none. They are trusted on this host only.
+	Issuers []string `json:"issuers,omitempty"`
 }
 
 // The cookie budget. A browser keeps about 180 cookies per registrable
@@ -154,9 +171,19 @@ func (n *counts) check(h Host) error {
 	if h.Endpoints == nil {
 		return fmt.Errorf(`claims: the host %s has no "endpoints" list`, h.Host)
 	}
+	for _, p := range h.Issuers {
+		if !ValidPrincipal(p) {
+			return fmt.Errorf("claims: issuer %q of %s is no application principal", p, h.Host)
+		}
+	}
 	held := map[string]string{}
 	for _, e := range h.Endpoints {
 		at := h.Host + e.Path
+		switch e.Access {
+		case "", AccessOpen, AccessKey:
+		default:
+			return fmt.Errorf("claims: access %q of %s is neither open nor key", e.Access, at)
+		}
 		if !ValidPrincipal(e.Principal) {
 			return fmt.Errorf("claims: %q is no application principal", e.Principal)
 		}
@@ -260,4 +287,54 @@ func (t *Table) Granted(host, principal, path string) bool {
 // Covers tells whether the request path p on host lies under an endpoint.
 func (t *Table) Covers(host, p string) bool {
 	return slices.ContainsFunc(t.Endpoints(host), func(e Endpoint) bool { return routing.Covers(e.Path, p) })
+}
+
+// Access is the access of path p on host: that of the longest endpoint of
+// exactly that host covering it, whether or not a session holds it
+// (AccessOpen or AccessKey), or AccessNone when none covers it.
+func (t *Table) Access(host, p string) string {
+	best, access := -1, AccessNone
+	for _, e := range t.Endpoints(host) {
+		if !routing.Covers(e.Path, p) || len(e.Path) <= best {
+			continue
+		}
+		best, access = len(e.Path), AccessOpen
+		if e.Access == AccessKey {
+			access = AccessKey
+		}
+	}
+	return access
+}
+
+// IsIssuer tells whether the table names principal an issuer of host. An
+// issuer of one host is nothing on another.
+func (t *Table) IsIssuer(host, principal string) bool {
+	if t == nil || host == "" || principal == "" {
+		return false
+	}
+	for _, h := range t.Hosts {
+		if h.Host == host {
+			return slices.Contains(h.Issuers, principal)
+		}
+	}
+	return false
+}
+
+// Issuers is how many (host, issuer) pairs the table names, each counted
+// once: each holds keys and ended key ids of its own (package keys).
+func (t *Table) Issuers() int {
+	if t == nil {
+		return 0
+	}
+	n := 0
+	for _, h := range t.Hosts {
+		seen := map[string]bool{}
+		for _, p := range h.Issuers {
+			if !seen[p] {
+				seen[p] = true
+				n++
+			}
+		}
+	}
+	return n
 }

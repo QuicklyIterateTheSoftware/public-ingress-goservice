@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
@@ -213,5 +214,37 @@ func TestAnEmptyTableStarts(t *testing.T) {
 	c, err := Load()
 	if err != nil || len(c.Table.Names()) != 0 {
 		t.Fatalf("%v %v", c.Table, err)
+	}
+}
+
+// An access other than open or key stops the start; each issuer of a host
+// adds its keys' memory to the worst case.
+func TestAnUnknownAccessStopsTheStartAndIssuersCount(t *testing.T) {
+	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
+	ep := func(access string) string {
+		return `{"version":1,"hosts":[{"host":"nodes.public.example.org","project":"nodes","endpoints":[` +
+			`{"path":"/join","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[]},` +
+			`{"path":"/join/sh","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[],"access":"` + access + `"}` +
+			`],"issuers":["application:nodes-control"]}]}`
+	}
+	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", ep("closed"))
+	if _, err := Load(); err == nil {
+		t.Fatal("a table with access closed started")
+	}
+	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":1,"hosts":[]}`)
+	plain, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", ep("key"))
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Table.Access("nodes.public.example.org", "/join/sh/x") != "key" {
+		t.Fatal("access key not read")
+	}
+	if d := c.Budget() - plain.Budget(); d != keys.CostPerIssuer {
+		t.Fatalf("an issuer adds %d bytes to the worst case, want %d", d, keys.CostPerIssuer)
 	}
 }

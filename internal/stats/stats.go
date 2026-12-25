@@ -35,6 +35,8 @@ type Stats struct {
 	rateLimited   int64
 	wrongName     int64
 	misdirected   int64
+	keyRefused    int64
+	keyLimited    int64
 }
 
 func (s *Stats) add(f func()) {
@@ -124,6 +126,13 @@ func (s *Stats) ForwardFailed() { s.add(func() { s.forwardFailed++ }) }
 // RateLimited counts a request answered 429 for its address's rate.
 func (s *Stats) RateLimited() { s.add(func() { s.rateLimited++ }) }
 
+// KeyRefused counts a request answered 401 for want of a valid download key.
+func (s *Stats) KeyRefused() { s.add(func() { s.keyRefused++ }) }
+
+// KeyLimited counts a request without a valid key answered 429 because its
+// address had too many refused keys on the host.
+func (s *Stats) KeyLimited() { s.add(func() { s.keyLimited++ }) }
+
 // HandshakeTooLarge counts a TLS handshake closed because the client sent
 // more than a handshake needs (a big ClientHello or client certificate).
 func (s *Stats) HandshakeTooLarge() { s.add(func() { s.tooLarge++ }) }
@@ -156,6 +165,9 @@ type Summary struct {
 	ForwardsFailed                                           int64
 	RateLimited                                              int64
 	HandshakesWrongName, Misdirected                         int64
+	// KeysRefused are 401s for want of a valid key, KeysLimited the 429s
+	// of the refused-key limit.
+	KeysRefused, KeysLimited int64
 }
 
 // Take returns the counts and starts the next interval at zero. The totals
@@ -168,13 +180,13 @@ func (s *Stats) Take() Summary {
 		HandshakesStalled: s.stalled, HandshakesShed: s.shed,
 		PublicHandshakesShed: s.publicShed, ConnectionsRefused: s.connRefused, StreamsRefused: s.streamFull, ConnectionsEvicted: s.connEvicted,
 		HandshakesTooLarge: s.tooLarge, RequestsEvicted: s.evicted, ForwardsFailed: s.forwardFailed, RateLimited: s.rateLimited,
-		HandshakesWrongName: s.wrongName, Misdirected: s.misdirected}
+		HandshakesWrongName: s.wrongName, Misdirected: s.misdirected, KeysRefused: s.keyRefused, KeysLimited: s.keyLimited}
 	if out.Served == nil {
 		out.Served = map[string]int64{}
 	}
 	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.busy, s.suppressed, s.stalled, s.shed = nil, 0, 0, 0, 0, 0, 0, 0, 0
 	s.publicShed, s.connRefused, s.streamFull, s.connEvicted, s.tooLarge, s.evicted, s.forwardFailed, s.rateLimited = 0, 0, 0, 0, 0, 0, 0, 0
-	s.wrongName, s.misdirected = 0, 0
+	s.wrongName, s.misdirected, s.keyRefused, s.keyLimited = 0, 0, 0, 0
 	return out
 }
 
@@ -199,7 +211,8 @@ func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
 		"handshakesShed", sum.PublicHandshakesShed, "connectionsRefused", sum.ConnectionsRefused, "connectionsEvicted", sum.ConnectionsEvicted,
 		"handshakesTooLarge", sum.HandshakesTooLarge, "requestsRefusedFull", sum.StreamsRefused,
 		"requestsEvicted", sum.RequestsEvicted, "forwardsFailed", sum.ForwardsFailed, "rateLimited", sum.RateLimited,
-		"handshakesWrongName", sum.HandshakesWrongName, "misdirected", sum.Misdirected)
+		"handshakesWrongName", sum.HandshakesWrongName, "misdirected", sum.Misdirected,
+		"keysRefused", sum.KeysRefused, "keysLimited", sum.KeysLimited)
 }
 
 // Run writes a summary every interval until ctx ends.

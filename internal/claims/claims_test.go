@@ -261,3 +261,87 @@ func TestTheDeployersReservedPrefixesAreOurs(t *testing.T) {
 		t.Errorf("reserved here %v, by the deployer %v", ours, deployer)
 	}
 }
+
+// The deployer's bytes of a table with download keys (qits-deployments
+// internal/publicingress table_test.go, qits-5197): access key per
+// endpoint, issuers per host, both left out where open or none.
+const deployersKeyTable = `{"version":1,"hosts":[` +
+	`{"host":"nodes.public.example.org","project":"nodes","endpoints":[` +
+	`{"path":"/docs","principal":"application:docs","application":"docs","environment":"dev","cookies":[]},` +
+	`{"path":"/join","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":["state"]},` +
+	`{"path":"/join/nodes-agent","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[],"access":"key"},` +
+	`{"path":"/join/sh","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[],"access":"key"}` +
+	`],"issuers":["application:nodes-control"]},` +
+	`{"host":"shop.public.example.org","project":"shop","endpoints":[` +
+	`{"path":"/cart","principal":"application:shop","application":"shop","environment":"dev","cookies":[],"access":"key"}` +
+	`]}]}`
+
+// The longest endpoint of the host decides; a path no endpoint of the host
+// covers is none, also where another host has it. Issuers are per host.
+func TestAccessIsTheLongestEndpointsOfTheHostAndIssuersArePerHost(t *testing.T) {
+	tab, err := Parse(deployersKeyTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, shop := "nodes.public.example.org", "shop.public.example.org"
+	for _, c := range []struct{ host, path, want string }{
+		{nodes, "/join", AccessOpen}, {nodes, "/join/", AccessOpen}, {nodes, "/join/x", AccessOpen},
+		{nodes, "/join/sh", AccessKey}, {nodes, "/join/sh/x", AccessKey}, {nodes, "/join/shx", AccessOpen},
+		{nodes, "/join/nodes-agent", AccessKey}, {nodes, "/docs/a", AccessOpen},
+		{nodes, "/joinx", AccessNone}, {nodes, "/", AccessNone}, {nodes, "/cart", AccessNone},
+		{shop, "/cart", AccessKey}, {shop, "/join", AccessNone}, {"other.public.example.org", "/join", AccessNone}, {"", "/join", AccessNone},
+	} {
+		if got := tab.Access(c.host, c.path); got != c.want {
+			t.Errorf("%s%s: %s, want %s", c.host, c.path, got, c.want)
+		}
+	}
+	if !tab.IsIssuer(nodes, "application:nodes-control") || tab.IsIssuer(shop, "application:nodes-control") ||
+		tab.IsIssuer(nodes, "application:docs") || tab.IsIssuer(nodes, "") || tab.IsIssuer("", "application:nodes-control") {
+		t.Fatal("issuers")
+	}
+	if n := tab.Issuers(); n != 1 {
+		t.Fatalf("%d issuers", n)
+	}
+	var none *Table
+	if none.Access(nodes, "/join") != AccessNone || none.IsIssuer(nodes, "application:nodes-control") || none.Issuers() != 0 {
+		t.Fatal("a nil table")
+	}
+	plain, err := Parse(table(ep("a", "/a")))
+	if err != nil || plain.Access(one, "/a") != AccessOpen || plain.IsIssuer(one, "application:a") || plain.Issuers() != 0 {
+		t.Fatalf("a table without access or issuers: %v", err)
+	}
+	open, err := Parse(table(strings.Replace(ep("a", "/a"), `"cookies":[]`, `"cookies":[],"access":"open"`, 1)))
+	if err != nil || open.Access(one, "/a") != AccessOpen {
+		t.Fatalf("access open: %v", err)
+	}
+	// The same issuer on two hosts is two issuers; twice on one is one.
+	two, err := Parse(hosts(
+		withIssuers(host("one", ep("a", "/a")), `"application:a","application:a"`),
+		withIssuers(host("two", ep("a", "/a")), `"application:a"`)))
+	if err != nil || two.Issuers() != 2 {
+		t.Fatalf("%v %d", err, two.Issuers())
+	}
+}
+
+// withIssuers adds an issuers list to a host's bytes.
+func withIssuers(host, list string) string {
+	return strings.TrimSuffix(host, "}") + `,"issuers":[` + list + `]}`
+}
+
+// Any access but open and key, and an issuer that is no application, stop
+// the start.
+func TestParseRefusesAnUnknownAccessOrABadIssuer(t *testing.T) {
+	for name, raw := range map[string]string{
+		"access":       table(strings.Replace(ep("a", "/a"), `"cookies":[]`, `"cookies":[],"access":"closed"`, 1)),
+		"access case":  table(strings.Replace(ep("a", "/a"), `"cookies":[]`, `"cookies":[],"access":"Key"`, 1)),
+		"access none":  table(strings.Replace(ep("a", "/a"), `"cookies":[]`, `"cookies":[],"access":"none"`, 1)),
+		"access type":  table(strings.Replace(ep("a", "/a"), `"cookies":[]`, `"cookies":[],"access":true`, 1)),
+		"issuer kind":  hosts(withIssuers(host("one", ep("a", "/a")), `"project:p"`)),
+		"issuer empty": hosts(withIssuers(host("one", ep("a", "/a")), `""`)),
+		"issuers top":  `{"version":1,"issuers":["application:a"],"hosts":[]}`,
+	} {
+		if _, err := Parse(raw); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
