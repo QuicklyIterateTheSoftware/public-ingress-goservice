@@ -350,7 +350,12 @@ A container that publishes a port can still route out through the host. So the s
    deployment grants it (`cap_add: NET_ADMIN`). As root or outside a container it does not start.
 2. It installs nftables rules in its own network namespace (table `inet public_ingress`). Answers and
    loopback pass. Every new connection out is blocked, name lookups too.
-3. It tries connections that must fail: the gateway, DNS, an address beyond the route, IPv6.
+3. It tries connections that must fail: the gateway, DNS, an address beyond the route, IPv6. A TCP
+   connection counts as blocked only when the rules' own reject ends it: the ICMP error
+   "administratively prohibited", sent by the container's own address. The kernel limits how many
+   ICMP errors it sends, so an attempt that hears nothing in 250 ms is made again, up to 10 times.
+   Any other answer, or silence in every attempt, stops the start. UDP counts as blocked only on
+   EPERM. The check usually takes milliseconds, at worst 2.5 s.
 4. It drops every capability, sets `no_new_privs` and executes itself again, so nothing in the
    process can change the rules. Then it checks again and serves.
 
@@ -373,9 +378,9 @@ a 401 are only counted.
 ## A release
 
 A host port has one owner, so a release stops the old task first. The ingress is dark for the drain
-(up to 10 s) and about 2 to 5 s more, for every project at once. For its first 30 s a new task holds a
-request for a declared path, or for one it does not know yet, up to 10 s while the services dial
-again.
+(up to 10 s) and about 2 to 5 s more (at worst another 5 s, when both checks of the lock take their
+full 2.5 s), for every project at once. For its first 30 s a new task holds a request for a declared
+path, or for one it does not know yet, up to 10 s while the services dial again.
 
 ## Settings
 
