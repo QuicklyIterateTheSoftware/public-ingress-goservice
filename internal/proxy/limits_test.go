@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
@@ -286,8 +285,7 @@ func TestAVictimOfAnotherHostIsOnlyTakenAboveItsPart(t *testing.T) {
 // running requests, of the queue, and of the requests held for a service
 // that is not there yet.
 func TestAHostCannotTakeAnothersPlaces(t *testing.T) {
-	table := &claims.Table{Version: 1, Hosts: []claims.Host{{Host: "one"}, {Host: "two"}, {Host: "three"}, {Host: "four"}}}
-	h := &Handler{Table: func() *claims.Table { return table },
+	h := &Handler{Hosts: fair.NewHosts("one", "two", "three", "four"),
 		Limits: Limits{QueueWait: 100 * time.Millisecond, SharedSources: true, MaxStreamsPerSession: 64, MaxStreamsPerPrincipal: 64}}
 	none := func(error) {}
 	take := func(host string, n int) int {
@@ -347,11 +345,9 @@ func TestTheCapsOfAnAddress(t *testing.T) {
 // held after a start, at most half. Another address is served. Every place
 // given back leaves no count behind.
 func TestOneAddressOnManyHostsStaysBounded(t *testing.T) {
-	table := &claims.Table{Version: 1}
 	var names []string
 	for i := range 6 {
 		names = append(names, fmt.Sprintf("h%d", i))
-		table.Hosts = append(table.Hosts, claims.Host{Host: names[i]})
 	}
 	v6 := func(h *Handler, i int) []string { return h.sources(fmt.Sprintf("[2001:db8:1:%x00::1]:1", i%8)) }
 	v4 := func(h *Handler, _ int) []string { return h.sources("192.0.2.1:1") }
@@ -360,7 +356,7 @@ func TestOneAddressOnManyHostsStaysBounded(t *testing.T) {
 		from        func(*Handler, int) []string
 		first, want int
 	}{{"IPv4", v4, 8, 16}, {"an IPv6 /48", v6, 16, 32}} {
-		h := &Handler{Table: func() *claims.Table { return table }, Limits: Limits{QueueWait: 50 * time.Millisecond}}
+		h := &Handler{Hosts: fair.NewHosts(names...), Limits: Limits{QueueWait: 50 * time.Millisecond}}
 		var mu sync.Mutex
 		var places []*place
 		flood := func(host string, from func(*Handler, int) []string) int {
@@ -428,8 +424,7 @@ func TestOneAddressOnManyHostsStaysBounded(t *testing.T) {
 // The queue: one address fills at most a quarter of it on a host and half
 // over all hosts, and what gives up waiting is counted out.
 func TestOneAddressHoldsAPartOfTheQueue(t *testing.T) {
-	table := &claims.Table{Version: 1, Hosts: []claims.Host{{Host: "a"}, {Host: "b"}, {Host: "c"}}}
-	h := &Handler{Table: func() *claims.Table { return table }, Limits: Limits{QueueWait: time.Second}}
+	h := &Handler{Hosts: fair.NewHosts("a", "b", "c"), Limits: Limits{QueueWait: time.Second}}
 	src := h.sources("192.0.2.1:1")
 	var wg sync.WaitGroup
 	for _, host := range []string{"a", "b", "c"} {

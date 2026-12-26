@@ -8,14 +8,12 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 )
 
 // Four addresses that begin small bodies and never end them hold no places, on one session with one path or with two.
 func TestSlowSmallBodiesHoldNoPlace(t *testing.T) {
 	t.Parallel()
-	e := start(t, options{maxRequests: 64, claims: []claims.Endpoint{{Principal: onboarding, Path: "/join"}, {Principal: onboarding, Path: "/nodes/api/agent"}}})
+	e := start(t, options{maxRequests: 64, claims: []endpoint{{Principal: onboarding, Path: "/join"}, {Principal: onboarding, Path: "/nodes/api/agent"}}})
 	c := e.dial(t, "qits-onboarding-service")
 	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(io.LimitReader(r.Body, 4097))
@@ -79,7 +77,7 @@ func TestAnAnsweredRequestGivesItsPlaceBack(t *testing.T) {
 	for name, h2 := range map[string]bool{"HTTP/1.1": false, "HTTP/2": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			e := start(t, options{maxRequests: 64, claims: []claims.Endpoint{{Principal: onboarding, Path: "/join"}, {Principal: onboarding, Path: "/nodes/api/agent"}}})
+			e := start(t, options{maxRequests: 64, claims: []endpoint{{Principal: onboarding, Path: "/join"}, {Principal: onboarding, Path: "/nodes/api/agent"}}})
 			c := e.dial(t, "qits-onboarding-service")
 			c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.ReadAll(io.LimitReader(r.Body, 4097))

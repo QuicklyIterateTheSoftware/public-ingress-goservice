@@ -11,13 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
 )
 
-// statusReader is the application whose op status is answered. The table
-// gives it nothing.
+// statusReader is the application whose op status is answered. Its
+// certificate states nothing.
 const statusReader = "qits-deployments"
 
 // status reads one status as qits-deployments does: a session of its own,
@@ -43,11 +43,13 @@ func pathOf(t *testing.T, st register.Status, host, path string) register.PathSt
 	return st.Paths[i]
 }
 
-// The status has every endpoint of every host, sorted, live or not, with the
+// The status has every endpoint of every host that a certificate states or
+// stated, sorted, live or not, with the
 // requests forwarded, and nothing a client sent.
 func TestTheStatusHasEveryEndpoint(t *testing.T) {
 	before := time.Now().Add(-time.Second)
 	e := start(t, twoHosts())
+	e.gone(t, "nodes-control", nodesHost, "/join")
 	c := e.dial(t, "qits-githost-goservice")
 	c.Serve(echo("githost"))
 	mustClaim(t, c, "/git")
@@ -56,8 +58,8 @@ func TestTheStatusHasEveryEndpoint(t *testing.T) {
 			t.Fatalf("answered %d", res.StatusCode)
 		}
 	}
-	e.get(t, "/undeclared", nil) // 404
-	e.get(t, "/shared/x", nil)   // 503: declared, no session
+	e.get(t, "/undeclared", nil) // 401
+	e.get(t, "/shared/x", nil)   // 401: stated, not claimed
 
 	st := e.status(t)
 	if st.StartedAt.Before(before) || st.Now.Before(st.StartedAt) {
@@ -87,7 +89,8 @@ func TestTheStatusHasEveryEndpoint(t *testing.T) {
 // The line itself: one line, with the names of the contract, and no field for
 // a time that never was.
 func TestTheStatusLine(t *testing.T) {
-	e := start(t, options{claims: []claims.Endpoint{{Path: "/git", Principal: githost}}})
+	e := start(t, options{claims: []endpoint{{Path: "/git", Principal: githost}}})
+	e.gone(t, "qits-githost-goservice", publicHost, "/git")
 	c := e.rawSession(t, statusReader)
 	ask := []byte(`{"op":"status"}` + "\n")
 	_, _ = c.Write(append(frame(yamuxData, yamuxSYN, 1, uint32(len(ask))), ask...))
@@ -111,14 +114,14 @@ func TestTheStatusLine(t *testing.T) {
 	if !strings.HasPrefix(head, `{"op":"status","status":{"startedAt":"2`) || !strings.Contains(head, `Z","now":"2`) {
 		t.Errorf("the line starts %q", head)
 	}
-	if want := `[{"host":"` + publicHost + `","path":"/git","principal":"` + githost + `","live":false,"sessions":0,"requests":0,"source":"table"}],"conflicts":[]}}` + "\n"; paths != want {
+	if want := `[{"host":"` + publicHost + `","path":"/git","principal":"` + githost + `","live":false,"sessions":0,"requests":0,"source":"certificate","remembered":true}],"conflicts":[]}}` + "\n"; paths != want {
 		t.Errorf("paths %q, want %q", paths, want)
 	}
 }
 
 // A hand-over between two tasks leaves no gap in liveSince; a real gap ends it.
 func TestLiveSinceSurvivesAHandOver(t *testing.T) {
-	e := start(t, options{claims: []claims.Endpoint{{Path: "/git", Principal: githost}}})
+	e := start(t, options{claims: []endpoint{{Path: "/git", Principal: githost}}})
 	claim := func(task string) *testclient.Client {
 		c := e.dialAs(t, "qits-githost-goservice", task)
 		mustClaim(t, c, "/git")
@@ -238,7 +241,9 @@ func TestStatusSessionsAreNotLogged(t *testing.T) {
 // Status sessions take only places that no host has reserved, so a service
 // still registers when they hold all they can.
 func TestStatusSessionsLeaveAHostItsReservedPart(t *testing.T) {
-	e := start(t, options{maxSessions: 4, maxPerPrincipal: 4}) // 2 of 4 are the host's
+	e := start(t, options{maxSessions: 4, maxPerPrincipal: 4})
+	service := e.dial(t, "qits-githost-goservice") // its host has a session, so 2 of 4 places
+	mustClaim(t, service, "/githost/public")
 	for range 2 {
 		if _, err := e.dial(t, statusReader).Status(5 * time.Second); err != nil {
 			t.Fatal(err)
@@ -250,9 +255,7 @@ func TestStatusSessionsLeaveAHostItsReservedPart(t *testing.T) {
 			t.Fatal("a third status session took a reserved place")
 		}
 	}
-	for range 2 {
-		mustClaim(t, e.dial(t, "qits-githost-goservice"), "/githost/public")
-	}
+	mustClaim(t, e.dial(t, "qits-githost-goservice"), "/githost/public")
 }
 
 // A reader that does not read loses its session; it holds up neither the
@@ -260,10 +263,21 @@ func TestStatusSessionsLeaveAHostItsReservedPart(t *testing.T) {
 func TestAStatusNobodyReadsEndsItsSession(t *testing.T) {
 	lines := &logLines{}
 	o := options{log: slog.New(slog.NewJSONHandler(lines, nil))}
-	for i := range 3000 { // about 450 KiB, more than yamux's window of 256 KiB
-		o.claims = append(o.claims, claims.Endpoint{Path: fmt.Sprintf("/git/%d", i), Principal: githost})
-	}
+	o.claims = []endpoint{{Path: "/git/1", Principal: githost}}
 	e := start(t, o)
+	// 100 applications of 30 paths, remembered: about 500 KiB, more than
+	// yamux's window of 256 KiB.
+	for i := range 100 {
+		s := site{Host: publicHost}
+		name := fmt.Sprintf("application:many-%d", i)
+		for k := range 30 {
+			s.Endpoints = append(s.Endpoints, endpoint{Path: fmt.Sprintf("/many/%d/%d", i, k), Principal: name})
+		}
+		sess := &routing.Session{Host: publicHost, Principal: name, Serial: fmt.Sprint(i), Stated: true, Grant: s.grant(name),
+			NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
+		e.book.Join(sess)
+		e.book.Leave(sess)
+	}
 	c := e.rawSession(t, statusReader)
 	ask := []byte(`{"op":"status"}` + "\n")
 	_, _ = c.Write(append(frame(yamuxData, yamuxSYN, 1, uint32(len(ask))), ask...))
@@ -273,7 +287,7 @@ func TestAStatusNobodyReadsEndsItsSession(t *testing.T) {
 	if !waitEvent(lines, "refused", register.StatusUnread, 9*time.Second) || !ended(c, 3*time.Second) {
 		t.Fatal("a status nobody reads kept its session")
 	}
-	if st := e.status(t); len(st.Paths) != 3000 || !pathOf(t, st, publicHost, "/git/1").Live {
+	if st := e.status(t); len(st.Paths) != 3001 || !pathOf(t, st, publicHost, "/git/1").Live {
 		t.Fatalf("the next status has %d paths", len(st.Paths))
 	}
 }

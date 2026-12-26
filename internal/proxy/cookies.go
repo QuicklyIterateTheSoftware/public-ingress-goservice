@@ -187,10 +187,10 @@ func base64url(v string) bool {
 // one is set. Refused: anything Go leaves unparsed, SameSite=None, the
 // __Host- and __Secure- prefixes, a quoted value, a cookie past
 // maxCookieBytes, every cookie past maxCookies, and every name the claim
-// does not declare (claims.MaxCookies: the declared names bound what the
-// public host can hold in a browser's jar).
+// does not declare (publicgrant.MaxCookies: the declared names bound what an
+// application can put in a browser's jar).
 func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []string {
-	declared := h.declared(sess, a.host, a.prefix)
+	declared := declaredCookies(sess, a.prefix)
 	var out []string
 	refused := ""
 	browser := a.browser
@@ -231,8 +231,8 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 		}
 		out = append(out, built.String())
 	}
-	// A path that declares no cookies sets none at all, so the cookies of all
-	// hosts together stay within the budget (claims.MaxCookies).
+	// A path that declares no cookies sets none at all, so the jar holds a
+	// browser secret only of the hosts that set cookies.
 	renew := a.renew && len(declared) > 0 && len(h.keys()) > 0
 	if renew && browser == "" {
 		browser = h.newSecret(a.host)
@@ -251,15 +251,11 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 	return out
 }
 
-// declared are the cookie names of prefix on host for the session that gets
-// the request: its certificate's for the claimed prefix when it states
-// anything (qits-5263), else the endpoint table's.
-func (h *Handler) declared(sess *routing.Session, host, prefix string) []string {
-	if sess != nil && sess.Stated {
-		p, _ := sess.StatedPath(prefix)
-		return p.Cookies
-	}
-	return h.table().Cookies(host, prefix)
+// declaredCookies are the cookie names that the certificate of the session
+// that gets the request states for the claimed prefix (qits-5263).
+func declaredCookies(sess *routing.Session, prefix string) []string {
+	p, _ := sess.StatedPath(prefix)
+	return p.Cookies
 }
 
 // newSecret is 16 random bytes and their MAC for host under the signing key.
@@ -301,7 +297,7 @@ func (h *Handler) requestCookies(lines []string, sess *routing.Session, host, pr
 	}
 	marker := cookieMarker(prefix)
 	keys := h.keys()
-	declared := h.declared(sess, host, prefix)
+	declared := declaredCookies(sess, prefix)
 	// A name that comes more than once passes not at all: another host may
 	// have planted one of them, and which comes first is its choice.
 	type pair struct{ name, value string }

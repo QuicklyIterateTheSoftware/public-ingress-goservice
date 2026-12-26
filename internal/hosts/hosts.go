@@ -1,12 +1,11 @@
-// Package hosts says which hosts the ingress serves (qits-5263): those of the
-// endpoint table, while there is one, and every <project>.public.<domain>
-// that the edge's own certificate covers with *.public.<domain>, exactly one
-// DNS label below it. So a project whose service's certificate states a path
-// needs no table entry, and no redeploy of the edge, to be served. The
-// domain is never built in: it comes from the table or the certificate.
+// Package hosts says which hosts the ingress serves (qits-5263): every
+// <project>.public.<domain> that the edge's own certificate covers with
+// *.public.<domain>, exactly one DNS label below it. So a new project needs
+// no redeploy of the edge to be served. The domain is never built in: it
+// comes from the certificate.
 //
 // A host that no service has is served too: its handshake completes and it
-// answers 401 to every path, as an undeclared path does.
+// answers 401 to every path, as a path nobody states does.
 package hosts
 
 import (
@@ -26,24 +25,17 @@ const maxHost = 253
 // Served is the hosts served now. Leaf is the edge's own certificate at the
 // moment of the call (certsource reloads it), nil before the first.
 type Served struct {
-	Table *claims.Table
-	Leaf  func() *x509.Certificate
+	Leaf func() *x509.Certificate
 }
 
 // Host is the served host that the server name names, in lower case with no
-// trailing dot, and whether there is one. A host of the table is the table's
-// own string.
+// trailing dot, and whether there is one.
 func (s *Served) Host(serverName string) (string, bool) {
-	if s == nil {
+	if s == nil || s.Leaf == nil {
 		return "", false
 	}
 	name := claims.NormalHost(serverName)
-	for _, h := range s.Table.Names() {
-		if h == name {
-			return h, true
-		}
-	}
-	if s.Leaf != nil && Covered(s.Leaf(), name) {
+	if Covered(s.Leaf(), name) {
 		// A copy: what is kept per host holds nothing of the client's
 		// buffers.
 		return strings.Clone(name), true

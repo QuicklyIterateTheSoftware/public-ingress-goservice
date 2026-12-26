@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
 )
 
@@ -60,13 +59,13 @@ func TestHostileFramesHarmNoOtherProject(t *testing.T) {
 		{"a control line of 200 000 bytes", append(frame(yamuxData, 0, 1, 200000), bytes.Repeat([]byte{'a'}, 200000)...), true},
 	}
 	app := func(i int, claimed bool) string { return fmt.Sprintf("evil-%d-%v", i, claimed) }
-	evil := claims.Host{Host: nodesHost, Project: "nodes"}
+	evil := site{Host: nodesHost}
 	for i := range cases {
 		for _, claimed := range []bool{false, true} {
-			evil.Endpoints = append(evil.Endpoints, claims.Endpoint{Path: "/" + app(i, claimed), Principal: "application:" + app(i, claimed)})
+			evil.Endpoints = append(evil.Endpoints, endpoint{Path: "/" + app(i, claimed), Principal: "application:" + app(i, claimed)})
 		}
 	}
-	e := start(t, options{claims: []claims.Endpoint{{Path: "/ok", Principal: githost}}, more: []claims.Host{evil}, sharedSources: true})
+	e := start(t, options{claims: []endpoint{{Path: "/ok", Principal: githost}}, more: []site{evil}, sharedSources: true})
 	honest := e.dial(t, "qits-githost-goservice")
 	honest.Serve(echo("honest"))
 	mustClaim(t, honest, "/ok")
@@ -101,7 +100,7 @@ func TestHostileFramesHarmNoOtherProject(t *testing.T) {
 	for i, tc := range cases {
 		for _, claimed := range []bool{false, true} {
 			path := "/" + app(i, claimed)
-			cert := e.anchors.Application(t, envName, app(i, claimed))
+			cert := e.cert(t, app(i, claimed), nodesHost)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()

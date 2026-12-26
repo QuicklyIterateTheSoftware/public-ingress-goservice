@@ -61,8 +61,8 @@ func (s *Stats) Total(prefix string) (t Total) {
 }
 
 // Served counts a public request forwarded on prefix: a host and a routed
-// path of it, never the path of the request. Only a path of the endpoint
-// table is routed, so the table bounds both maps.
+// path of it, never the path of the request. Only a path
+// that a certificate of the platform's CA states is routed.
 func (s *Stats) Served(prefix string) {
 	s.add(func() {
 		if s.served == nil {

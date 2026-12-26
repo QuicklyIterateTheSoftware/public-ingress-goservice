@@ -19,9 +19,9 @@ type StatusMessage struct {
 	Status Status `json:"status"`
 }
 
-// Status is the state of every endpoint. It names endpoints of the table,
-// routes, the paths the certificates state or stated, and nothing a client
-// sent: no address, no query, no request path.
+// Status is the state of every endpoint. It names routes, the paths the
+// certificates state or stated, and nothing a client sent: no address, no
+// query, no request path.
 type Status struct {
 	// StartedAt tells one process from the next: the counts start there.
 	StartedAt time.Time `json:"startedAt"`
@@ -57,7 +57,7 @@ type PathStatus struct {
 	// Requests are those forwarded since StartedAt; it never goes down.
 	Requests      int64     `json:"requests"`
 	LastRequestAt time.Time `json:"lastRequestAt,omitzero"`
-	// Source is where the path comes from: "table" or "certificate".
+	// Source is where the path comes from: always "certificate".
 	Source string `json:"source"`
 	// Remembered: the remembered statement of the application's newest
 	// certificate names the path (package grants); with live false its
@@ -72,39 +72,25 @@ const statusTimeout = 5 * time.Second
 // StatusUnread ends a session whose client did not read its status in time.
 const StatusUnread = "status-unread"
 
-// status is the state now: one entry for each endpoint of the table, each
-// path a live or remembered certificate states (package grants), and each
-// routed path, once per host, path and principal. A claim installs only what
-// the table or a certificate grants, so the routes add only what is both.
+// status is the state now: one entry for each path a live or remembered
+// certificate states (package grants) and each routed path, once per host,
+// path and principal.
 func (s *Server) status() Status {
 	type key struct{ host, path, principal string }
 	routes := s.Registry.Routes()
 	at := map[key]*PathStatus{}
-	entry := func(host, path, principal, source string) *PathStatus {
+	entry := func(host, path, principal string) *PathStatus {
 		k := key{host, path, principal}
 		if at[k] == nil {
-			at[k] = &PathStatus{Host: host, Path: path, Principal: principal, Source: source}
+			at[k] = &PathStatus{Host: host, Path: path, Principal: principal, Source: routing.SourceCertificate}
 		}
 		return at[k]
 	}
-	for _, host := range s.Table.Names() {
-		for _, e := range s.Table.Endpoints(host) {
-			entry(host, e.Path, e.Principal, routing.SourceTable)
-		}
-	}
 	for _, p := range s.Grants.Paths() {
-		if p.Remembered {
-			entry(p.Host, p.Path, p.Principal, routing.SourceCertificate).Remembered = true
-		} else {
-			entry(p.Host, p.Path, p.Principal, routing.SourceCertificate)
-		}
+		entry(p.Host, p.Path, p.Principal).Remembered = p.Remembered
 	}
 	for _, r := range routes {
-		source := routing.SourceCertificate
-		if s.Table.Granted(r.Host, r.Principal, r.Prefix) {
-			source = routing.SourceTable
-		}
-		p := entry(r.Host, r.Prefix, r.Principal, source)
+		p := entry(r.Host, r.Prefix, r.Principal)
 		p.Live, p.LiveSince, p.Sessions = true, instant(r.Since), r.Sessions
 	}
 	paths := make([]PathStatus, 0, len(at))

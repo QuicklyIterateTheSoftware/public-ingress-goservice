@@ -3,7 +3,7 @@
 // public-ingress makes no call of its own (qits-3523): everything it needs to
 // decide comes in its environment at deploy time, or in the workload
 // certificates of the services that register (qits-5263). A missing required
-// value or a broken one stops the start; the endpoint table is optional.
+// value or a broken one stops the start.
 package config
 
 import (
@@ -47,18 +47,12 @@ type Config struct {
 	// 8443, the published one). A request's Host may name no other, and the
 	// forwarded headers and redirects name it.
 	PublicPort string
-	// Table is the endpoint table (QITS_PUBLIC_ENDPOINT_TABLE, JSON), handed
-	// over by the deployer: hosts and their endpoints for the services whose
-	// certificate states nothing (qits-5263). Optional: missing or empty is
-	// nil, no table; one that is there is parsed and checked as before, and
-	// a broken one stops the start. A table with no hosts is valid.
-	Table *claims.Table
 	// Anchors are the platform's trust anchors (QITS_TRUST_ANCHORS, PEM CA
 	// certificates, injected by the deployer), and only those: a claiming
 	// service's workload certificate must chain to one. Required.
 	Anchors *x509.CertPool
 	// HoldWindow and HoldMax: for HoldWindow after start (default 30s), a
-	// request for a granted prefix with no session yet waits up to HoldMax
+	// request for a path with no session yet waits up to HoldMax
 	// (default 10s) for one (QITS_PUBLIC_HOLD_WINDOW, QITS_PUBLIC_HOLD_MAX).
 	HoldWindow time.Duration
 	HoldMax    time.Duration
@@ -186,11 +180,6 @@ func Load() (Config, error) {
 	c.PublicPort = get("QITS_PUBLIC_PORT", "8443")
 	if n, err := strconv.ParseUint(c.PublicPort, 10, 16); err != nil || n == 0 || strconv.FormatUint(n, 10) != c.PublicPort {
 		return c, fmt.Errorf("QITS_PUBLIC_PORT: %q is not a port", c.PublicPort)
-	}
-	if raw := os.Getenv("QITS_PUBLIC_ENDPOINT_TABLE"); strings.TrimSpace(raw) != "" {
-		if c.Table, err = claims.Parse(raw); err != nil {
-			return c, err
-		}
 	}
 	if c.Anchors, err = Anchors(os.Getenv("QITS_TRUST_ANCHORS")); err != nil {
 		return c, err
@@ -438,13 +427,12 @@ func positiveAtMost(name string, def, max int) (int, error) {
 //     smallbody.go), beyond its connection: 8 KiB of it, the HTTP/2 stream
 //     and the goroutine; 256 at once measured 42 KiB each, 48 KiB;
 //   - the answer to op status (register, status.go), made for one session at a
-//     time: 1 MiB measured for 3200 endpoints. The table holds at most what
-//     the 128 KiB of one environment variable can declare, and the
-//     certificates state at most 32 paths each, for 128 sessions and 128
-//     remembered applications: 9 200 entries, 4 MiB;
+//     time: 1 MiB measured for 3200 endpoints. The certificates state at
+//     most 32 paths each, for 128 sessions and 128 remembered applications:
+//     8 192 entries, 2.6 MiB, rounded up to 4 MiB;
 //   - a certificate's statement (package grants), for each session and each
 //     of the 128 remembered applications: 8 KiB; a conflict, 1 KiB;
-//   - the process itself: runtime, code, endpoint table, certificates, 24 MiB.
+//   - the process itself: runtime, code, certificates, 24 MiB.
 //
 // ClientMaxRequestsPerSession is the most forwarded requests per session
 // the client libraries take: 32 streams of 256 KiB fill their 8 MiB bound.
@@ -499,9 +487,9 @@ const (
 // the deployment declares, so the worst case leaves 2 MiB for the
 // collector inside the limit and 55 MiB outside it.
 //
-// Neither the number of hosts nor the table changes it: the hosts share each
-// limit (package fair), no limit is per host, and the issuers, which the
-// certificates name now, are at most keys.MaxIssuers.
+// The number of hosts does not change it: the hosts share each limit
+// (package fair), no limit is per host, and the issuers, which the
+// certificates name, are at most keys.MaxIssuers.
 func (c Config) Budget() int64 {
 	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending + int64(max(c.MaxPending/2, 1))*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +

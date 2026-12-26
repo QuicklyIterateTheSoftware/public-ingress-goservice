@@ -11,8 +11,6 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
-const table = `{"version":1,"hosts":[{"host":"nodes.public.example.test","project":"nodes","endpoints":[{"path":"/join","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[]}]}]}`
-
 func setAll(t *testing.T, anchors string) {
 	for _, name := range []string{"QITS_HTTP_ADDR", "QITS_PUBLIC_ADDR", "QITS_TLS_CERT_FILE", "QITS_TLS_KEY_FILE", "QITS_TLS_RELOAD_INTERVAL", "QITS_PUBLIC_DRAIN_TIMEOUT",
 		"QITS_PUBLIC_PORT", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID", "QITS_PUBLIC_STATUS_PRINCIPAL",
@@ -28,7 +26,6 @@ func setAll(t *testing.T, anchors string) {
 	// Removed: set at all, even empty, it stops the start.
 	t.Setenv("QITS_PUBLIC_CLIENT_ADDRESSES", "")
 	_ = os.Unsetenv("QITS_PUBLIC_CLIENT_ADDRESSES")
-	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", table)
 	t.Setenv("QITS_TRUST_ANCHORS", anchors)
 }
 
@@ -52,22 +49,19 @@ func TestDefaults(t *testing.T) {
 		c.StatusPrincipal != "application:qits-deployments-goservice" {
 		t.Fatalf("defaults: %+v", c)
 	}
-	if !c.Table.Granted("nodes.public.example.test", "application:nodes-control", "/join") || c.Anchors == nil {
-		t.Fatalf("the handed-over table and anchors: %+v", c)
+	if c.Anchors == nil {
+		t.Fatalf("the handed-over anchors: %+v", c)
 	}
 }
 
-// Missing or broken configuration stops the start: a broken endpoint table,
-// no anchors, an anchor that is no CA. public-ingress needs no idp client: none of
+// Missing or broken configuration stops the start: no anchors, an anchor that
+// is no CA. public-ingress needs no idp client: none of
 // QITS_RESOURCE_IDP_* is read.
 func TestMissingConfigurationStopsTheStart(t *testing.T) {
 	ca := testpki.NewCA(t, "anchors")
 	leaf := ca.Application(t, "dev", "x")
 	leafPEM := "-----BEGIN CERTIFICATE-----\n" + b64(leaf.Certificate[0]) + "-----END CERTIFICATE-----\n"
 	for name, set := range map[string]func(){
-		"broken endpoint table":              func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", "{") },
-		"another table version":              func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":2,"hosts":[]}`) },
-		"qits-public's table":                func() { t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":1,"claims":[]}`) },
 		"a public port of 0":                 func() { t.Setenv("QITS_PUBLIC_PORT", "0") },
 		"a public port with a zero in front": func() { t.Setenv("QITS_PUBLIC_PORT", "08443") },
 		"a public port that is an address":   func() { t.Setenv("QITS_PUBLIC_PORT", ":8443") },
@@ -206,73 +200,42 @@ func TestTheRemovedClientAddressSettingStopsTheStart(t *testing.T) {
 	}
 }
 
-// Without a table the ingress starts (qits-5263): the certificates state
-// what is served. Unset and empty are both no table.
-func TestNoTableStarts(t *testing.T) {
+// QITS_PUBLIC_ENDPOINT_TABLE is no setting: whatever it holds, the
+// configuration is the one without it.
+func TestTheEndpointTableVariableIsIgnored(t *testing.T) {
 	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
-	for _, v := range []string{"", "  \n"} {
+	t.Setenv("QITS_PUBLIC_TASK_ID", "task")
+	want, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"", "{", "garbage", `{"version":1,"hosts":[{"host":"nodes.public.example.test"}]}`} {
 		t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", v)
-		c, err := Load()
-		if err != nil || c.Table != nil {
-			t.Fatalf("%q: %v %v", v, c.Table, err)
+		got, err := Load()
+		if err != nil {
+			t.Fatalf("%q: %v", v, err)
 		}
-		if err := c.Fits(352 << 20); err != nil {
-			t.Fatal(err)
+		if !got.Anchors.Equal(want.Anchors) {
+			t.Errorf("%q changed the anchors", v)
 		}
-	}
-	_ = os.Unsetenv("QITS_PUBLIC_ENDPOINT_TABLE")
-	if c, err := Load(); err != nil || c.Table != nil {
-		t.Fatalf("unset: %v %v", c.Table, err)
+		got.Anchors = want.Anchors // a pool of its own for each Load
+		if got != want {
+			t.Errorf("%q changed the configuration: %+v, want %+v", v, got, want)
+		}
 	}
 }
 
-// An empty table is valid: the ingress starts and serves no host.
-func TestAnEmptyTableStarts(t *testing.T) {
+// The worst case counts every issuer that may be held at once, wherever the
+// certificates name them.
+func TestTheWorstCaseCountsTheIssuers(t *testing.T) {
 	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
-	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":1,"hosts":[]}`)
-	c, err := Load()
-	if err != nil || len(c.Table.Names()) != 0 {
-		t.Fatalf("%v %v", c.Table, err)
-	}
-}
-
-// An access other than open or key stops the start. The issuers the table
-// names add nothing to the worst case: it counts keys.MaxIssuers of them,
-// wherever they are named.
-func TestAnUnknownAccessStopsTheStartAndIssuersCount(t *testing.T) {
-	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
-	ep := func(access string) string {
-		return `{"version":1,"hosts":[{"host":"nodes.public.example.org","project":"nodes","endpoints":[` +
-			`{"path":"/join","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[]},` +
-			`{"path":"/join/sh","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[],"access":"` + access + `"}` +
-			`],"issuers":["application:nodes-control"]}]}`
-	}
-	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", ep("closed"))
-	if _, err := Load(); err == nil {
-		t.Fatal("a table with access closed started")
-	}
-	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":1,"hosts":[]}`)
-	plain, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", ep("key"))
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Table.Access("nodes.public.example.org", "/join/sh/x") != "key" {
-		t.Fatal("access key not read")
-	}
-	if d := c.Budget() - plain.Budget(); d != 0 {
-		t.Fatalf("an issuer of the table adds %d bytes to the worst case", d)
-	}
-	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", "")
-	none, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if none.Budget() != plain.Budget() || plain.Budget() < keys.MaxIssuers*keys.CostPerIssuer {
-		t.Fatalf("the worst case without a table %d, with one %d", none.Budget(), plain.Budget())
+	limits := c
+	limits.MaxHandshakes, limits.MaxPending, limits.MaxRegistering, limits.MaxConnections, limits.MaxSessions, limits.MaxRequests = 0, 0, 0, 0, 0, 0
+	if limits.Budget() < costBase+keys.MaxIssuers*keys.CostPerIssuer {
+		t.Fatalf("the worst case beside the limits is %d bytes, less than the process and %d issuers", limits.Budget(), keys.MaxIssuers)
 	}
 }

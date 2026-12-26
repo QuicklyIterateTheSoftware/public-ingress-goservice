@@ -1,11 +1,11 @@
 // Package proxy is the public listener's handler: it sends each request down
 // a stream of the session that claimed its path on its host, and answers 404
-// for a path nobody declared there (401 first without a valid key). The host
+// for a path that nobody states there (401 first without a valid key). The host
 // is the one server.OnlyHosts checked, never what the request says.
 //
-// What a path's access is, and which cookies pass, comes from the session
-// that holds its route: its certificate's statement when it states anything
-// (qits-5263, package grants), else the endpoint table.
+// What a path's access is, and which cookies pass, comes from what the
+// certificate of the session that holds its route states (qits-5263, package
+// grants).
 //
 // public-ingress dials nothing for a public request: every request goes down a
 // socket a service opened.
@@ -40,16 +40,12 @@ const PrefixHeader = "X-Qits-Public-Prefix"
 // Handler is the public handler.
 type Handler struct {
 	Registry *routing.Registry
-	// Table is the endpoint table held, nil without one: the access, the
-	// hold and the cookies of the paths of sessions whose certificate
-	// states nothing.
-	Table func() *claims.Table
 	// Grants are the certificates' statements: the access of the paths of
-	// sessions whose certificate states something, and the remembered
-	// paths that answer 503 while their service is away. Nil: none.
+	// the live sessions, and the remembered paths that answer 503 while
+	// their service is away. Nil: none.
 	Grants *grants.Book
 	// Hosts are the hosts that share the limits (package fair): those with
-	// a session now and the table's. Nil: the table's.
+	// a session now. Nil: no host has a part.
 	Hosts *fair.Hosts
 	// PublicPort is the port the public sees, "8443". It is part of the
 	// forwarded Host, X-Forwarded-Host and Forwarded, and of what counts as
@@ -64,9 +60,9 @@ type Handler struct {
 	keyOnce    sync.Once
 	randomKey  []byte
 	// Started is when this task started; HoldWindow after it, a request for
-	// a granted prefix with no session yet waits up to HoldMax for one, and
-	// so does a request for a path nothing knows yet: after a start the edge
-	// knows no certificate's statement until its service dials again.
+	// a path with no session yet waits up to HoldMax for one, also when
+	// nothing knows the path: after a start the edge knows no certificate's
+	// statement until its service dials again.
 	Started    time.Time
 	HoldWindow time.Duration
 	HoldMax    time.Duration
@@ -101,9 +97,6 @@ type Handler struct {
 	rateMu   sync.Mutex
 	rateLast time.Time
 	rateRest int
-
-	hostsOnce  sync.Once
-	tableHosts *fair.Hosts
 
 	failMu   sync.Mutex
 	failLast time.Time
@@ -181,7 +174,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sources := h.sources(r.RemoteAddr)
-	if !h.rates.allowOn(sources, host, h.hostSet().Has(host), time.Now()) {
+	if !h.rates.allowOn(sources, host, h.Hosts.Has(host), time.Now()) {
 		h.tooFast(r.RemoteAddr)
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "429 too many requests", http.StatusTooManyRequests)
@@ -201,7 +194,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	access, known := h.access(host, p, sess)
 	if !ok && !known && h.holding() && h.hold(host, sources) {
 		// In the hold after a start the edge knows no certificate's
-		// statement: a path nothing knows waits as a declared one, and its
+		// statement: a path nothing knows waits as a remembered one, and its
 		// key is checked after the wait (qits-5263, rule 7).
 		prefix, sess, ok = h.wait(r.Context(), host, p)
 		h.unhold(host, sources)
@@ -212,8 +205,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok && known {
-		// Declared in the table, or remembered of a certificate: 503 while
-		// its service is away. Memory never lets a request through.
+		// Remembered of a certificate: 503 while its service is away.
+		// Memory never lets a request through.
 		if h.holding() && h.hold(host, sources) {
 			prefix, sess, ok = h.wait(r.Context(), host, p)
 			h.unhold(host, sources)
@@ -387,42 +380,17 @@ func (h *Handler) retryAfter() string {
 	return "5"
 }
 
-// table is the endpoint table, nil without one.
-func (h *Handler) table() *claims.Table {
-	if h.Table == nil {
-		return nil
-	}
-	return h.Table()
-}
-
-// hostSet are the hosts that share the limits.
-func (h *Handler) hostSet() *fair.Hosts {
-	if h.Hosts != nil {
-		return h.Hosts
-	}
-	h.hostsOnce.Do(func() { h.tableHosts = fair.NewHosts(h.table().Names()...) })
-	return h.tableHosts
-}
-
 // holding tells whether this task is in its hold after the start.
 func (h *Handler) holding() bool { return time.Since(h.Started) < h.HoldWindow }
 
 // access is the access of path p on host (claims.AccessOpen, AccessKey or
 // AccessNone), and known tells whether anything knows the path: a session
-// holds its route, the table declares it, or a certificate's statement is
-// remembered. With a holder, sess, the access of its application decides
-// (grants.Book.Access); without one the table's, else key for a remembered
-// path, which memory never opens.
+// holds its route, or a certificate's statement of it is remembered. With a
+// holder, sess, the access of its application decides (grants.Book.Access);
+// without one it is key for a remembered path, which memory never opens.
 func (h *Handler) access(host, p string, sess *routing.Session) (access string, known bool) {
-	table := h.table()
 	if sess != nil {
-		if h.Grants == nil {
-			return table.Access(host, p), true
-		}
 		return h.Grants.Access(host, p, sess.Principal), true
-	}
-	if a := table.Access(host, p); a != claims.AccessNone {
-		return a, true
 	}
 	if h.Grants.Remembered(host, p) {
 		return claims.AccessKey, true
@@ -436,7 +404,7 @@ func (h *Handler) hold(host string, sources []string) bool {
 	h.heldMu.Lock()
 	defer h.heldMu.Unlock()
 	if h.held == nil {
-		h.held, h.heldFrom = fair.Shared(orDefaultInt(h.MaxHeld, 64), h.hostSet()), addrCounts{}
+		h.held, h.heldFrom = fair.Shared(orDefaultInt(h.MaxHeld, 64), h.Hosts), addrCounts{}
 	}
 	if !h.held.Room(host) || !h.heldFrom.room(units(sources), host, waitingCaps(h.held.Total())) {
 		return false

@@ -1,5 +1,5 @@
 // Package keys checks download keys (public-138, as qits-public's qits-5197):
-// a path the endpoint table does not grant as open on a host answers only to
+// a path that no certificate states as open on a host answers only to
 // a request that carries a valid key of an issuer of that host.
 //
 //	qk1.<kid>.<payload>.<sig>
@@ -39,9 +39,8 @@ const (
 	// TestAFullIssuerFitsItsCost measures it).
 	CostPerIssuer = 1 << 20
 	// MaxIssuers is how many (host, issuer) pairs are held at once, over all
-	// hosts (Admit): the certificates name the issuers now, not a fixed
-	// table, so their number has a bound of its own (config.Budget counts
-	// MaxIssuers*CostPerIssuer).
+	// hosts (Admit): the certificates name the issuers, so their number
+	// has a bound of its own (config.Budget counts MaxIssuers*CostPerIssuer).
 	MaxIssuers = 16
 )
 

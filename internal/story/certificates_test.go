@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
@@ -17,8 +16,7 @@ import (
 
 // The certificates state what a service may publish (qits-5263): the CA
 // writes it into the workload certificate as URI names, and the edge reads
-// it from there. The table is the fallback for a certificate that states
-// nothing.
+// it from there. A certificate that states nothing grants nothing.
 
 const shopHost = "shop.public.example.test"
 
@@ -64,12 +62,13 @@ func refusedClaim(t *testing.T, c *testclient.Client, reason string, prefixes ..
 	}
 }
 
-// A certificate that states something is judged by it alone: a path the
-// table gives its application, but the certificate does not state, is
-// refused; the stated one is served, from a host and a path no table has.
-func TestACertificateThatStatesSomethingIsJudgedByItAlone(t *testing.T) {
+// A service is judged by its own certificate alone: a path that other
+// certificates of its application state, but this one does not, is refused;
+// the stated one is served.
+func TestAServiceIsJudgedByItsOwnCertificateAlone(t *testing.T) {
 	e := start(t, options{})
-	c := e.mustDialStated(t, "qits-onboarding-service", publicHost, time.Time{}, grantPath(publicHost, "/onboarding/new", "open"))
+	e.gone(t, "qits-onboarding-service", publicHost, "/onboarding/api/redeem")
+	c := e.mustDialStated(t, "qits-onboarding-service", publicHost, time.Now().Add(-time.Hour), grantPath(publicHost, "/onboarding/new", "open"))
 	c.Serve(echo("onboarding"))
 	refusedClaim(t, c, routing.NotDeclared, "/onboarding/api/redeem")
 	mustClaim(t, c, "/onboarding/new")
@@ -77,14 +76,13 @@ func TestACertificateThatStatesSomethingIsJudgedByItAlone(t *testing.T) {
 		t.Fatalf("the stated path: %d %s", res.StatusCode, body)
 	}
 	if res, _ := e.get(t, "/onboarding/api/redeem", http.Header{"Qits-Key": {e.key(t, publicHost)}}); res.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("the table's path, unclaimed: %d", res.StatusCode)
+		t.Errorf("the other certificate's path, unclaimed: %d", res.StatusCode)
 	}
 }
 
 // A certificate that states something broken, for another host or under
-// another domain grants nothing, and the table is not asked: the session
-// may hold nothing.
-func TestABrokenStatementGrantsNothingAndNeverFallsBackToTheTable(t *testing.T) {
+// another domain grants nothing: the session may hold nothing.
+func TestABrokenStatementGrantsNothing(t *testing.T) {
 	lines := &logLines{}
 	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
 	for name, uri := range map[string]string{
@@ -102,7 +100,7 @@ func TestABrokenStatementGrantsNothingAndNeverFallsBackToTheTable(t *testing.T) 
 	if len(lines.events("refused")) == 0 || !slices.ContainsFunc(lines.events("refused"), func(m map[string]any) bool { return m["reason"] == "bad-statement" }) {
 		t.Error("no bad-statement line")
 	}
-	// The same application with a certificate that states nothing: the table.
+	// The same application with a statement that holds.
 	c := e.dial(t, "qits-onboarding-service")
 	mustClaim(t, c, "/onboarding/api/redeem")
 }
@@ -117,15 +115,15 @@ func TestTheRegisteredLineNamesItsSource(t *testing.T) {
 	for _, m := range lines.events("registered") {
 		got[m["principal"].(string)] = m["source"]
 	}
-	if got[githost] != "table" || got[onboarding] != "certificate" {
+	if got[githost] != "certificate" || got[onboarding] != "certificate" {
 		t.Fatalf("sources %v", got)
 	}
 }
 
-// Without a table the service starts and serves what the certificates
-// state, on hosts no table names.
-func TestWithoutATableTheCertificatesAreServed(t *testing.T) {
-	e := start(t, options{noTable: true})
+// The ingress serves what the certificates state, on every host that its own
+// certificate covers.
+func TestWhatTheCertificatesStateIsServed(t *testing.T) {
+	e := start(t, options{})
 	c := e.mustDialStated(t, "shop", shopHost, time.Time{}, grantPath(shopHost, "/cart", "open"))
 	c.Serve(echo("shop"))
 	mustClaim(t, c, "/cart")
@@ -135,8 +133,8 @@ func TestWithoutATableTheCertificatesAreServed(t *testing.T) {
 	// A host with no service completes its handshake and answers 401 to every path.
 	e.refusedAt(t, "a host with no service", "empty.public.example.test", "/cart", nil)
 	e.refusedAt(t, "another path", shopHost, "/other", nil)
-	// A table service has nothing to fall back to.
-	refusedClaim(t, e.dial(t, "qits-githost-goservice"), routing.NotDeclared, "/githost/public")
+	// A service whose certificate states nothing gets nothing.
+	refusedClaim(t, e.mustDialStated(t, "qits-githost-goservice", publicHost, time.Time{}), routing.NotDeclared, "/githost/public")
 }
 
 // refusedAt asks host for path and wants the one answer of a refused key.
@@ -146,7 +144,7 @@ func (e *env) refusedAt(t *testing.T, what, host, path string, header http.Heade
 	refusedAlike(t, what, res, body)
 }
 
-// A new path on a new host works beside a table, without a restart.
+// A new path on a new host works beside the others, without a restart.
 func TestANewPathWorksWithoutARestart(t *testing.T) {
 	e := start(t, options{})
 	mustClaim(t, e.dial(t, "qits-githost-goservice"), "/githost/public")
@@ -174,7 +172,7 @@ func TestANewPathWorksWithoutARestart(t *testing.T) {
 // What is remembered counts as key: a live /a key and a remembered /a/b
 // open of the same application make /a/b/c need a key.
 func TestARememberedOpenPathNeedsAKey(t *testing.T) {
-	e := start(t, options{noTable: true})
+	e := start(t, options{})
 	// The newest certificate states /a/b open; its task went away.
 	newest := e.mustDialStated(t, "shop", shopHost, time.Now().Add(-time.Minute), grantPath(shopHost, "/a/b", "open"))
 	mustClaim(t, newest, "/a/b")
@@ -193,7 +191,7 @@ func TestARememberedOpenPathNeedsAKey(t *testing.T) {
 // Two live tasks of one application whose certificates differ on a path:
 // it needs a key until the old one is gone.
 func TestAnOverlapOfOldAndNewTaskWithDifferentAccessNeedsAKey(t *testing.T) {
-	e := start(t, options{noTable: true})
+	e := start(t, options{})
 	old := e.mustDialStated(t, "shop", shopHost, time.Now().Add(-time.Hour), grantPath(shopHost, "/cart", "open"))
 	old.Serve(echo("old"))
 	mustClaim(t, old, "/cart")
@@ -219,7 +217,7 @@ func TestAnOverlapOfOldAndNewTaskWithDifferentAccessNeedsAKey(t *testing.T) {
 // Another application's statement never changes the access of a path: it
 // is refused held-by-other and counts for nothing.
 func TestAnotherApplicationsStatementNeverChangesTheAccess(t *testing.T) {
-	e := start(t, options{noTable: true})
+	e := start(t, options{})
 	holder := e.mustDialStated(t, "shop", shopHost, time.Time{}, grantPath(shopHost, "/cart", "open"))
 	holder.Serve(echo("shop"))
 	mustClaim(t, holder, "/cart")
@@ -235,7 +233,7 @@ func TestAnotherApplicationsStatementNeverChangesTheAccess(t *testing.T) {
 // until its service is back; one whose service does not come answers 401
 // after the hold.
 func TestARestartHoldsAnUnknownPathUntilTheServiceIsBack(t *testing.T) {
-	e := start(t, options{noTable: true, holdWindow: time.Minute, holdMax: 2 * time.Second})
+	e := start(t, options{holdWindow: time.Minute, holdMax: 2 * time.Second})
 	go func() {
 		time.Sleep(300 * time.Millisecond)
 		c, err := e.dialStated(t, "shop", shopHost, time.Time{}, grantPath(shopHost, "/cart", "open"))
@@ -259,7 +257,7 @@ func TestARestartHoldsAnUnknownPathUntilTheServiceIsBack(t *testing.T) {
 		t.Error("the unknown path was not held")
 	}
 	// After the window nothing is held.
-	late := start(t, options{noTable: true})
+	late := start(t, options{})
 	began = time.Now()
 	late.refusedAt(t, "after the window", shopHost, "/cart", nil)
 	if time.Since(began) > time.Second {
@@ -270,7 +268,7 @@ func TestARestartHoldsAnUnknownPathUntilTheServiceIsBack(t *testing.T) {
 // A remembered path whose service is gone answers 503, 401 first without a
 // key; it is never forwarded and never open. The status lists it.
 func TestARememberedPathWhoseServiceIsGoneAnswers503(t *testing.T) {
-	e := start(t, options{noTable: true})
+	e := start(t, options{})
 	c := e.mustDialStated(t, "shop", shopHost, time.Time{}, grantPath(shopHost, "/cart", "open"))
 	c.Serve(echo("shop"))
 	mustClaim(t, c, "/cart")
@@ -298,7 +296,7 @@ func TestARememberedPathWhoseServiceIsGoneAnswers503(t *testing.T) {
 // conflict until it is over.
 func TestTheStatusListsAConflict(t *testing.T) {
 	lines := &logLines{}
-	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil)), noTable: true})
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
 	holder := e.mustDialStated(t, "shop", shopHost, time.Time{}, grantPath(shopHost, "/cart", "open"))
 	mustClaim(t, holder, "/cart")
 	if st := e.status(t); st.Conflicts == nil || len(st.Conflicts) != 0 {
@@ -328,7 +326,7 @@ func TestTheStatusListsAConflict(t *testing.T) {
 // An issuer by its certificate sends its lines; a newer certificate of the
 // same application that names it no issuer makes the edge forget its keys.
 func TestAnIssuerFromItsCertificate(t *testing.T) {
-	e := start(t, options{noTable: true})
+	e := start(t, options{})
 	k := newIssuerKey(t)
 	c := e.mustDialStated(t, "shop", shopHost, time.Now().Add(-time.Hour), grantPath(shopHost, "/cart", "key"), grantIssuer(shopHost))
 	c.Serve(echo("shop"))
@@ -361,7 +359,7 @@ func TestAnIssuerFromItsCertificate(t *testing.T) {
 // At most keys.MaxIssuers issuers at once: the next one's lines are refused.
 func TestAtMostSixteenIssuers(t *testing.T) {
 	lines := &logLines{}
-	e := start(t, options{noTable: true, log: slog.New(slog.NewJSONHandler(lines, nil)), maxPerPrincipal: 2})
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil)), maxPerPrincipal: 2})
 	for i := range keys.MaxIssuers {
 		e.keys.Admit(keys.Issuer{Host: shopHost, Principal: "application:other" + string(rune('a'+i))}, time.Now().Add(time.Hour), time.Now())
 	}
@@ -377,15 +375,16 @@ func TestAtMostSixteenIssuers(t *testing.T) {
 	}
 }
 
-// The status principal asks on any served host, one no table names too.
+// The status principal asks on any served host, one with no service too.
 func TestTheStatusIsAnsweredOnAnyServedHost(t *testing.T) {
-	e := start(t, options{claims: []claims.Endpoint{{Path: "/git", Principal: githost}}})
+	e := start(t, options{claims: []endpoint{{Path: "/git", Principal: githost}}})
+	e.gone(t, "qits-githost-goservice", publicHost, "/git")
 	c, err := e.dialHost(t, statusReader, shopHost)
 	if err != nil {
 		t.Fatal(err)
 	}
 	st, err := c.Status(5 * time.Second)
-	if err != nil || len(st.Paths) != 1 || st.Paths[0].Source != "table" {
+	if err != nil || len(st.Paths) != 1 || st.Paths[0].Source != "certificate" {
 		t.Fatalf("%+v %v", st, err)
 	}
 }

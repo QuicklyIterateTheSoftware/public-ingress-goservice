@@ -73,7 +73,7 @@ func TestOnlyHostsComparesTheServerNameAndTheHost(t *testing.T) {
 	}
 }
 
-// With an empty table nothing passes.
+// With no host served nothing passes.
 func TestNoHostsNoRequest(t *testing.T) {
 	for _, name := range []string{"", oneHost} {
 		r := httptest.NewRequest("GET", "https://x/x", nil)

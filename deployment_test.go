@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/x509"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,8 +40,8 @@ func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 	d := declaration(t)
 	want := map[string]string{
 		"application": "public-ingress",
-		// The deployer hands the endpoint table only to this application of
-		// this repository, and only with this key (qits-5006).
+		// The deployer hands the certificate for *.public.<domain> only to this
+		// application of this repository, and only with this key (qits-5006).
 		"public_ingress": "true",
 		"health_path":    "/q/health/ready",
 		"exposure":       "isolated",
@@ -151,7 +150,6 @@ func TestTheServicePublishesInHostModeOnly(t *testing.T) {
 // The README and the deployment state the worst case Budget computes with
 // the defaults, and the memory the deployment declares.
 func TestTheMemoryFiguresAgree(t *testing.T) {
-	t.Setenv("QITS_PUBLIC_ENDPOINT_TABLE", `{"version":1,"hosts":[]}`)
 	t.Setenv("QITS_TRUST_ANCHORS", string(testpki.NewCA(t, "anchors").PEM))
 	cfg, err := config.Load()
 	if err != nil {
@@ -174,20 +172,5 @@ func TestTheMemoryFiguresAgree(t *testing.T) {
 	mem := declaration(t)["memory"]
 	if !strings.Contains(string(readme), "`memory: "+mem+"`") {
 		t.Errorf("README.md does not state memory: %s", mem)
-	}
-}
-
-// The start names each host that the certificate does not cover.
-func TestTheStartNamesHostsTheCertificateDoesNotCover(t *testing.T) {
-	leaf, err := x509.ParseCertificate(testpki.NewCA(t, "ca").Server(t, "*.public.example.test").Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := uncovered(leaf, []string{"nodes.public.example.test", "nodes.public.example.org"})
-	if len(got) != 1 || got[0] != "nodes.public.example.org" {
-		t.Errorf("%v", got)
-	}
-	if got := uncovered(nil, []string{"nodes.public.example.test"}); got != nil {
-		t.Errorf("without a certificate: %v", got)
 	}
 }

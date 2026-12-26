@@ -35,7 +35,7 @@ func (h *Handler) beginBody(host string, sources []string) bool {
 	h.bodiesMu.Lock()
 	defer h.bodiesMu.Unlock()
 	if h.bodies == nil {
-		h.bodies, h.bodiesFrom = fair.Shared(maxReading, h.hostSet()), addrCounts{}
+		h.bodies, h.bodiesFrom = fair.Shared(maxReading, h.Hosts), addrCounts{}
 	}
 	if !h.bodies.Room(host) || !h.bodiesFrom.room(sources, host, runningCaps(maxReadingPerAddress, maxReading)) {
 		return false

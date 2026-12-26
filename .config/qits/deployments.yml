@@ -7,12 +7,11 @@
 application: public-ingress
 
 # THE INGRESS OF ALL PROJECTS (qits-5007): the deployer hands it a certificate for
-# *.public.<domain> and, optionally, the table of the approved endpoints
-# (QITS_PUBLIC_ENDPOINT_TABLE, the fallback for services whose certificate states nothing), and it
-# answers the names <project>.public.<domain>. What a service may publish comes from its workload
-# certificate (qits-5263), so a new path needs no new release of the ingress. Only this application of this repository, in the project
-# `public`, may state it. THE KEY IS NEW (qits-5006): a deployer without it does not know the key
-# and refuses this whole file, so that deployer has to be live before the first release from here.
+# *.public.<domain>, and it answers the names <project>.public.<domain>. What a service may publish
+# comes from its workload certificate (qits-5263), so a new path needs no new release of the
+# ingress. Only this application of this repository, in the project `public`, may state it. THE KEY
+# IS NEW (qits-5006): a deployer without it does not know the key and refuses this whole file, so
+# that deployer has to be live before the first release from here.
 #
 # The ingress has no name of its own, so there is no `host:` and no `public_name:`.
 public_ingress: true
@@ -41,21 +40,21 @@ cap_add: NET_ADMIN
 publishes: 8443:8443
 publish_mode: host
 
-# STOP-FIRST: a host port has one binder, so a new task cannot start beside the old one. The
-# release is dark: on SIGTERM the old task says goaway to every session, stops taking connections,
-# and lets running requests finish for up to 10 s (QITS_PUBLIC_DRAIN_TIMEOUT); then swarm starts
-# the new task, which locks its egress and listens. The lock runs its check twice, usually in
-# milliseconds, at worst 2.5 s each. Dark time: the drain plus about 2 to 5 s, at worst 5 s more.
-# In its first 30 s a new task holds requests for a declared path up to 10 s while the services dial
-# again. Downloads longer than the drain are cut.
+# STOP-FIRST: a host port has one binder, so a new task cannot start beside the old one. The release
+# is dark: on SIGTERM the old task says goaway to every session, stops taking connections, and lets
+# running requests finish for up to 10 s (QITS_PUBLIC_DRAIN_TIMEOUT); then swarm starts the new
+# task, which locks its egress and listens. The lock runs its check twice, usually in milliseconds,
+# at worst 2.5 s each. Dark time: the drain plus about 2 to 5 s, at worst 5 s more. In its first 30
+# s a new task holds requests for a path whose service is not there up to 10 s while the services
+# dial again. Downloads longer than the drain are cut.
 update_order: stop-first
 stop_grace_period: 15s
 
 # MEMORY: every limit that a client can fill is capped, and the worst case of all of them together
 # is ~297 MiB (internal/config Budget), 16 issuers of download keys (1 MiB each) and the
-# certificates' statements included. Neither the number of projects nor the table changes it:
-# they share each limit. 352m holds it, with the Go heap's soft limit at 85 % (299 MiB), derived
-# at start from the cgroup. The service refuses to start if its limits do not fit the container.
+# certificates' statements included. The number of projects does not change it: they share each
+# limit. 352m holds it, with the Go heap's soft limit at 85 % (299 MiB), derived at start from the
+# cgroup. The service refuses to start if its limits do not fit the container.
 memory: 352m
 
 # ITS OWN CERTIFICATE, for *.public.<domain> only, never the platform's shared wildcard key. The
@@ -65,6 +64,6 @@ memory: 352m
 #
 # No `resources:`: no idp client, no database. What the ingress needs beside the certificate is
 # QITS_TRUST_ANCHORS, which every service gets: a registering service's workload certificate must
-# chain to them. It refuses to start without the anchors, or with a broken table.
+# chain to them. It refuses to start without the anchors.
 tls: own
 certificate_reload: restart

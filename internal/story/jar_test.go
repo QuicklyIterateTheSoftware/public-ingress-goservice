@@ -8,27 +8,21 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 )
 
 // Eighth review, finding 1: one claimant filled the browser's cookie jar for
 // the registrable domain through the redirects of one navigation, and
 // Chrome evicted the platform session (set by the idp with
 // Domain=example.test), the other claim's cookie and __Host-qpb. Only
-// declared names are set now, so the public host holds at most
-// claims.MaxCookies+1 cookies in a jar. The table is JSON, as the deployer
-// hands it over.
+// names that the certificate states are set, at most publicgrant.MaxCookies
+// of an application.
 func TestAClaimantCannotEvictOtherCookies(t *testing.T) {
 	chrome := chromeAt(t, "--host-resolver-rules=MAP *.example.test 127.0.0.1")
-	table, err := claims.Parse(`{"version": 1, "hosts": [{"host": "` + publicHost + `", "project": "qits", "endpoints": [
-		{"path": "/onboarding/api/redeem", "principal": "application:qits-onboarding-service", "application": "qits-onboarding-service", "environment": "dev", "cookies": ["own"]},
-		{"path": "/githost/public", "principal": "application:qits-githost-goservice", "application": "qits-githost-goservice", "environment": "dev", "cookies": ["aa", "ab"]},
-		{"path": "/githost/raw", "principal": "application:qits-githost-goservice", "application": "qits-githost-goservice", "environment": "dev", "cookies": ["ga"]}]}]}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := start(t, options{claims: table.Endpoints(publicHost)})
+	e := start(t, options{claims: []endpoint{
+		{Path: "/onboarding/api/redeem", Principal: onboarding, Cookies: []string{"own"}},
+		{Path: "/githost/public", Principal: githost, Cookies: []string{"aa", "ab"}},
+		{Path: "/githost/raw", Principal: githost, Cookies: []string{"ga"}},
+	}})
 	_, port, _ := net.SplitHostPort(e.addr)
 	pub := "https://qits.public.example.test:" + port
 

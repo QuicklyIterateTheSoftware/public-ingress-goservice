@@ -19,7 +19,6 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
 )
 
@@ -201,7 +200,7 @@ func (e *env) wire2(method, path, authority string, extra [][2]string, body stri
 // startRaw starts a host with /ok served by a rawService that answers "hi".
 func startRaw(t *testing.T) (*env, *rawService, string) {
 	t.Helper()
-	e := start(t, options{claims: []claims.Endpoint{{Path: "/ok", Principal: githost}}, sharedSources: true})
+	e := start(t, options{claims: []endpoint{{Path: "/ok", Principal: githost}}, sharedSources: true})
 	c := e.dial(t, "qits-githost-goservice")
 	b := &rawService{}
 	go b.run(c, func([]byte) string {
@@ -386,7 +385,7 @@ func TestNoRequestIsSmuggled(t *testing.T) {
 // to another service, gets its own answer, and no header outside the
 // allowlist comes through.
 func TestAHostileAnswerDoesNotReachTheNextRequest(t *testing.T) {
-	e := start(t, options{claims: []claims.Endpoint{{Path: "/ok", Principal: githost}, {Path: "/evil", Principal: "application:" + evilApp}}, sharedSources: true})
+	e := start(t, options{claims: []endpoint{{Path: "/ok", Principal: githost}, {Path: "/evil", Principal: "application:" + evilApp}}, sharedSources: true})
 	good := e.dial(t, "qits-githost-goservice")
 	good.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "HONEST"+r.URL.RawQuery) }))
 	mustClaim(t, good, "/ok")

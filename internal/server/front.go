@@ -31,15 +31,15 @@ import (
 // reach it at the public name, as anyone does (qits-3523).
 type Front struct {
 	// Hosts names the host a server name names, if it is served (in lower
-	// case, one trailing dot dropped: hosts.Served.Host): the table's, and
-	// one label below the *.public.<domain> of the current certificate. A
+	// case, one trailing dot dropped: hosts.Served.Host): one label below
+	// the *.public.<domain> of the current certificate. A
 	// ClientHello whose server name is absent or not served is refused in
 	// the handshake with unrecognized_name: the public and the claiming
 	// services alike. The node's other names reach the same address. Nil
 	// refuses every client.
 	Hosts HostFunc
 	// HostSet are the hosts that share the connections (package fair):
-	// those with a session now and the table's. Nil: no host has a part.
+	// those with a session now. Nil: no host has a part.
 	HostSet *fair.Hosts
 	// Certs is the public certificate, for both kinds of client.
 	Certs certsource.CertSource

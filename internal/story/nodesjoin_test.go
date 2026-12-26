@@ -12,8 +12,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 )
 
 // nodesControlJoin is a copy of internal/server/testdata/public-join.json in nodes-control-goservice, whose
@@ -37,7 +35,7 @@ func TestAnAnswerOfNodesControlArrivesWithItsSignature(t *testing.T) {
 	if err != nil || len(key) != ed25519.PublicKeySize {
 		t.Fatalf("the key %q", recorded.Key)
 	}
-	e := start(t, options{claims: []claims.Endpoint{{Principal: githost, Path: "/join"}}})
+	e := start(t, options{claims: []endpoint{{Principal: githost, Path: "/join"}}})
 	c := e.dial(t, "qits-githost-goservice")
 	if reply, err := c.Claim("/join"); err != nil || reply.Op != "claimed" {
 		t.Fatalf("%+v, %v", reply, err)

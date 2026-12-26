@@ -17,7 +17,6 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
 )
@@ -31,8 +30,8 @@ const (
 // services, and each a path of its own.
 func twoHosts() options {
 	return options{
-		claims: []claims.Endpoint{{Path: "/shared", Principal: githost}, {Path: "/git", Principal: githost}},
-		more: []claims.Host{{Host: nodesHost, Project: "nodes", Endpoints: []claims.Endpoint{
+		claims: []endpoint{{Path: "/shared", Principal: githost}, {Path: "/git", Principal: githost}},
+		more: []site{{Host: nodesHost, Endpoints: []endpoint{
 			{Path: "/shared", Principal: control}, {Path: "/join", Principal: control}}}},
 		sharedSources: true, // one test address: the per-address caps do not act
 	}
@@ -41,7 +40,7 @@ func twoHosts() options {
 // dialHost connects the application name on host.
 func (e *env) dialHost(t *testing.T, name, host string) (*testclient.Client, error) {
 	t.Helper()
-	return testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: e.anchors.Application(t, envName, name),
+	return testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: e.cert(t, name, host),
 		Roots: e.publicCA.Pool(), ServerName: host})
 }
 
@@ -111,7 +110,7 @@ func askWith(t *testing.T, c *http.Client, url string, header http.Header) (*htt
 	return res, got
 }
 
-// Each host serves the paths the table gives it, each from its own service,
+// Each host serves the paths that are stated for it, each from its own service,
 // and nothing of the other's, over HTTP/2 and HTTP/1.1.
 func TestEachHostServesItsOwnPaths(t *testing.T) {
 	e := start(t, twoHosts())
@@ -158,8 +157,8 @@ func TestEachHostServesItsOwnPaths(t *testing.T) {
 				t.Errorf("%s%s: the service saw Host %q and %v", tc.host, tc.path, got.Host, got.Header)
 			}
 		}
-		// A host the certificate covers that is not in the table: served
-		// (qits-5263), with no service, so 401 for every path.
+		// A host the certificate covers that has no service: served
+		// (qits-5263), so 401 for every path.
 		if res, err := c.Get("https://other.public.example.test:" + port + "/shared"); err != nil || res.StatusCode != http.StatusUnauthorized {
 			t.Errorf("a host with no service: %v %v, want 401", res, err)
 		} else {
@@ -326,15 +325,15 @@ func TestAHostHeaderBesideTheAuthorityChangesNothing(t *testing.T) {
 	}
 }
 
-// A service registers only on the host whose table names it, and there only
-// its own paths, whatever its certificate gives it elsewhere. An application
-// that the host's table does not name learns only that.
+// A service registers only on the host that its certificate states, and there
+// only its own paths, whatever its certificate gives it elsewhere. It learns
+// nothing of what another application holds or states.
 func TestARegistrationIsBoundToTheHostInSNI(t *testing.T) {
 	o := twoHosts()
 	// both has a path on either host; the paths differ.
 	both := "application:both"
-	o.claims = append(o.claims, claims.Endpoint{Path: "/both-a", Principal: both})
-	o.more[0].Endpoints = append(o.more[0].Endpoints, claims.Endpoint{Path: "/both-b", Principal: both})
+	o.claims = append(o.claims, endpoint{Path: "/both-a", Principal: both})
+	o.more[0].Endpoints = append(o.more[0].Endpoints, endpoint{Path: "/both-b", Principal: both})
 	e := start(t, o)
 
 	for _, tc := range []struct {
@@ -344,7 +343,7 @@ func TestARegistrationIsBoundToTheHostInSNI(t *testing.T) {
 		{"nodes-control", publicHost, "/shared", routing.NotDeclared}, // the same path there is another's
 		{"nodes-control", publicHost, "/git", routing.NotDeclared},    // that project's path
 		{"qits-githost-goservice", nodesHost, "/join", routing.NotDeclared},
-		{"nodes-control", nodesHost, "/both-b", routing.HeldByOther}, // the right host, another's path
+		{"nodes-control", nodesHost, "/both-b", routing.NotDeclared}, // the right host, another's path
 		{"nodes-control", nodesHost, "/git", routing.NotDeclared},
 		{"both", publicHost, "/both-b", routing.NotDeclared}, // on both hosts, but each path on its own
 		{"both", nodesHost, "/both-a", routing.NotDeclared},
@@ -363,12 +362,22 @@ func TestARegistrationIsBoundToTheHostInSNI(t *testing.T) {
 			t.Errorf("%s claims %s/shared and %s: granted", tc.app, tc.host, tc.path)
 		}
 	}
-	// None of them serves anything: every path waits for its service.
+	// None of them serves anything. A path that a certificate stated for its
+	// own host waits for its service, one stated for another host only is
+	// unknown; without a key they look alike.
 	_, port, _ := net.SplitHostPort(e.addr)
 	c := e.client("", true, nil)
-	for _, u := range []string{publicHost + ":" + port + "/shared", publicHost + ":" + port + "/git", nodesHost + ":" + port + "/join", nodesHost + ":" + port + "/both-b"} {
-		if res, got := ask(t, c, "https://"+u, ""); res.StatusCode != http.StatusServiceUnavailable {
-			t.Errorf("%s: %d from %q, want 503", u, res.StatusCode, got.ServedBy)
+	for _, tc := range []struct {
+		host, path string
+		want       int
+	}{
+		{publicHost, "/shared", 404}, {publicHost, "/git", 404}, {publicHost, "/both-a", 503},
+		{nodesHost, "/join", 503}, {nodesHost, "/both-b", 503}, {nodesHost, "/both-a", 404},
+	} {
+		e.refusedAt(t, tc.host+tc.path, tc.host, tc.path, nil)
+		u := "https://" + tc.host + ":" + port + tc.path
+		if res, got := askWith(t, c, u, http.Header{"Qits-Key": {e.key(t, tc.host)}}); res.StatusCode != tc.want {
+			t.Errorf("%s: %d from %q, want %d", u, res.StatusCode, got.ServedBy, tc.want)
 		}
 	}
 	// And one service with endpoints on both hosts holds a session on each.
@@ -389,7 +398,7 @@ func TestARegistrationIsBoundToTheHostInSNI(t *testing.T) {
 // public, and gets no session.
 func TestTheOldProtocolNameRegistersNothing(t *testing.T) {
 	e := start(t, twoHosts())
-	c, err := testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: e.anchors.Application(t, envName, "nodes-control"),
+	c, err := testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: e.cert(t, "nodes-control", nodesHost),
 		Roots: e.publicCA.Pool(), ServerName: nodesHost, ALPN: []string{"qits-public/1"}})
 	if err != nil {
 		return
@@ -399,12 +408,12 @@ func TestTheOldProtocolNameRegistersNothing(t *testing.T) {
 	}
 }
 
-// With an empty table the ingress runs; the hosts its certificate covers
-// complete the handshake and answer 401 to every path, and a service whose
+// With no service that states anything the ingress runs; the hosts its
+// certificate covers complete the handshake and answer 401 to every path, and a service whose
 // certificate states nothing may claim nothing. A name the certificate does
 // not cover, or none, is refused in the handshake.
-func TestAnEmptyTableServesNothing(t *testing.T) {
-	e := start(t, options{noHosts: true})
+func TestWithNothingStatedNothingIsServed(t *testing.T) {
+	e := start(t, options{claims: []endpoint{}})
 	for _, host := range []string{publicHost, nodesHost} {
 		e.refusedAt(t, host, host, "/githost/public", nil)
 	}
@@ -461,13 +470,22 @@ func TestARedirectBuiltFromTheForwardedHostWorks(t *testing.T) {
 	}
 }
 
-// One project's services cannot use up the sessions: another project's
-// service still registers. Applications the host's table does not name count
-// for no project.
+// One project's services cannot use up the sessions: another project that has
+// a session still gets its part. Applications whose certificate states nothing
+// for the host count for no project.
 func TestAProjectCannotTakeAnothersSessions(t *testing.T) {
 	o := twoHosts()
 	o.maxSessions, o.maxPerPrincipal = 8, 8 // 2 reserved for each host
 	e := start(t, o)
+	quiet := func(e *env) {
+		t.Helper()
+		c, err := e.dialHost(t, "nodes-control", nodesHost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustClaim(t, c, "/join")
+	}
+	quiet(e)
 	opened := 0
 	for range 10 {
 		c, err := e.dialHost(t, "qits-githost-goservice", publicHost)
@@ -481,25 +499,17 @@ func TestAProjectCannotTakeAnothersSessions(t *testing.T) {
 	if opened != 6 {
 		t.Errorf("one project holds %d of 8 sessions, want 6", opened)
 	}
-	for range 2 {
-		c, err := e.dialHost(t, "nodes-control", nodesHost)
-		if err != nil {
-			t.Fatal(err)
-		}
-		mustClaim(t, c, "/join")
-	}
-	// A stranger's session on the quiet host uses none of its places.
+	quiet(e) // the second of its two places
+	// A stranger's session on the quiet host uses none of its places: 4 of 8,
+	// as the only host with a session.
 	e2 := start(t, o)
+	quiet(e2)
 	for range 10 {
 		_, _ = e2.dialHost(t, "stranger", nodesHost)
 	}
 	time.Sleep(100 * time.Millisecond)
-	for range 2 {
-		c, err := e2.dialHost(t, "nodes-control", nodesHost)
-		if err != nil {
-			t.Fatal(err)
-		}
-		mustClaim(t, c, "/join")
+	for range 3 {
+		quiet(e2)
 	}
 }
 

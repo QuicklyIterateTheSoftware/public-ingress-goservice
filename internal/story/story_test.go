@@ -1,6 +1,6 @@
-// Package story_test runs public-ingress end to end in one process: the claim
-// table and the anchors as the deployer hands them over, the one public
-// listener that takes both the public and the claiming services (ALPN
+// Package story_test runs public-ingress end to end in one process: the
+// anchors as the deployer hands them over, the services' certificates as the
+// CA states in them what each may publish, the one public listener that takes both the public and the claiming services (ALPN
 // public-ingress/1 with a workload certificate), and small claiming services
 // (testclient). Two CAs stand apart as they do live: the public certificate's
 // issuer, which the clients trust, and the platform's anchors, which issue
@@ -9,6 +9,7 @@ package story_test
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -20,6 +21,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +43,7 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 	"qits.wohlben.eu/qits-integrations-golib/downloadkey"
+	"qits.wohlben.eu/qits-integrations-golib/publicgrant"
 )
 
 const (
@@ -65,19 +68,102 @@ type env struct {
 	keys *keys.Store
 	// book is what the certificates state (qits-5263).
 	book *grants.Book
+	// sites are what the certificates state (cert), issued how many it made.
+	sites  []site
+	issued atomic.Int64
+}
+
+// endpoint is one path that the CA states in the certificate of the
+// application Principal.
+type endpoint struct {
+	Path, Principal string
+	Cookies         []string
+	// Access is claims.AccessOpen or AccessKey; empty is open.
+	Access string
+}
+
+// site is what the services of one project state for its host. Issuers are
+// the principals whose certificate names them an issuer there.
+type site struct {
+	Host      string
+	Endpoints []endpoint
+	Issuers   []string
+}
+
+// grant is what the certificate of principal states for s.Host.
+func (s site) grant(principal string) publicgrant.Grant {
+	g := publicgrant.Grant{Host: s.Host, Issuer: slices.Contains(s.Issuers, principal)}
+	for _, p := range s.Endpoints {
+		if p.Principal == principal {
+			g.Paths = append(g.Paths, publicgrant.Path{Path: p.Path, Access: cmp.Or(p.Access, claims.AccessOpen), Cookies: p.Cookies})
+		}
+	}
+	return g
+}
+
+// states are the URI names in the certificate of the application name when
+// it dials host. A certificate states one host: this one, if the application
+// has a path there, else another that it has a path on, as a service that
+// dials the wrong host. None for an application without a path.
+func (e *env) states(t *testing.T, name, host string) []string {
+	t.Helper()
+	var g publicgrant.Grant
+	for _, s := range e.sites {
+		if own := s.grant("application:" + name); !own.Empty() && (g.Empty() || s.Host == host) {
+			g = own
+		}
+	}
+	if g.Empty() {
+		return nil
+	}
+	uris, err := g.URIs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, u := range uris {
+		out = append(out, u.String())
+	}
+	return out
+}
+
+// cert is the certificate of the application name for a session on host. Each
+// is issued a second after the one before, as that of a task that replaces
+// another. Certificates of one second would not do: when a session ends whose
+// certificate is no older than a live one's, it is the remembered one, and its
+// open paths ask for a key although the live one states them open
+// (grants.Book.Access).
+func (e *env) cert(t *testing.T, name, host string) tls.Certificate {
+	t.Helper()
+	issued := time.Now().Add(-10*time.Minute + time.Duration(e.issued.Add(1))*time.Second)
+	return e.anchors.Stated(t, envName, name, issued, 0, e.states(t, name, host)...)
+}
+
+// gone has the application name claim prefixes on host and end its session:
+// what its certificate states is remembered then, and its service is away.
+func (e *env) gone(t *testing.T, name, host string, prefixes ...string) {
+	t.Helper()
+	c, err := e.dialHost(t, name, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustClaim(t, c, prefixes...)
+	_ = c.Session.Close()
+	waitFor(t, "the end of the session of "+name, func() bool {
+		return !slices.ContainsFunc(prefixes, func(p string) bool { return len(e.registry.Holders(host, p)) > 0 })
+	})
 }
 
 type options struct {
 	holdWindow time.Duration
 	holdMax    time.Duration
-	// claims are the endpoints of publicHost, more those of further hosts.
-	claims []claims.Endpoint
-	more   []claims.Host
+	// claims are what the services' certificates state for publicHost (nil:
+	// a path of onboarding and one of githost), more those of further hosts.
+	claims []endpoint
+	more   []site
 	// issuers are publicHost's issuer principals (public-138); those of
 	// further hosts are in more.
 	issuers []string
-	// noHosts leaves the table empty, noTable leaves it out (nil).
-	noHosts, noTable bool
 	// addr reuses an address: a restarted task.
 	addr string
 	// publicCA and anchors reuse the CAs of an earlier task.
@@ -109,31 +195,23 @@ func start(t *testing.T, o options) *env {
 		o.publicCA, o.anchors = testpki.NewCA(t, "public CA"), testpki.NewCA(t, "qits anchors")
 	}
 	if o.claims == nil {
-		o.claims = []claims.Endpoint{
+		o.claims = []endpoint{
 			{Principal: onboarding, Path: "/onboarding/api/redeem", Cookies: []string{"inside", "root", "own", "strict"}},
 			{Principal: githost, Path: "/githost/public", Cookies: []string{"own"}},
 		}
-	}
-	table := &claims.Table{Version: 1, Hosts: append([]claims.Host{{Host: publicHost, Project: "qits", Endpoints: o.claims, Issuers: o.issuers}}, o.more...)}
-	if o.noHosts {
-		table.Hosts = nil
-	}
-	if o.noTable {
-		table = nil
 	}
 	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.public.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
 	if _, err := certs.Load(); err != nil {
 		t.Fatal(err)
 	}
-	served := &hosts.Served{Table: table, Leaf: certs.Leaf}
-	shared := fair.NewHosts(table.Names()...)
+	served := &hosts.Served{Leaf: certs.Leaf}
+	shared := fair.NewHosts()
 	registry := routing.NewRegistry()
-	registry.SetTable(1, table.Granted)
 	counts, started := &stats.Stats{}, time.Now()
 	issued := &keys.Store{}
-	book := &grants.Book{Table: table, Hosts: shared, Keys: issued}
-	reg := &register.Server{Registry: registry, Table: table, Served: served.Host, Hosts: shared, Grants: book,
+	book := &grants.Book{Hosts: shared, Keys: issued}
+	reg := &register.Server{Registry: registry, Served: served.Host, Hosts: shared, Grants: book,
 		TaskID: "task-1", Log: o.log, Keys: issued,
 		FirstClaimTimeout: o.firstClaim, MaxSessions: o.maxSessions, MaxSessionsPerPrincipal: o.maxPerPrincipal,
 		MaxStreams: 2 * o.maxRequests, MaxStreamsPerSession: 2 * o.maxPerSession, StreamCloseTimeout: o.streamCloseTimeout,
@@ -152,7 +230,7 @@ func start(t *testing.T, o options) *env {
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	handler := &proxy.Handler{
-		Registry: registry, Keys: issued, Table: func() *claims.Table { return table }, PublicPort: port, Grants: book, Hosts: shared,
+		Registry: registry, Keys: issued, PublicPort: port, Grants: book, Hosts: shared,
 		Stats: counts, Started: started, HoldWindow: o.holdWindow, HoldMax: o.holdMax, MaxHeld: o.maxRequests, Log: o.log,
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
@@ -166,6 +244,7 @@ func start(t *testing.T, o options) *env {
 	go front.Serve(ln, srv)
 	e := &env{
 		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler, keys: issued, book: book,
+		sites:     append([]site{{Host: publicHost, Endpoints: o.claims, Issuers: o.issuers}}, o.more...),
 		publicURL: "https://" + publicHost + ":" + port,
 		addr:      ln.Addr().String(),
 		public:    &http.Client{Transport: toListener(ln.Addr().String(), &tls.Config{RootCAs: o.publicCA.Pool(), ServerName: publicHost})},
@@ -192,7 +271,7 @@ func (e *env) dial(t *testing.T, name string) *testclient.Client {
 func (e *env) dialAs(t *testing.T, name, instance string) *testclient.Client {
 	t.Helper()
 	c, err := testclient.Dial(t, testclient.Options{
-		Addr: e.addr, Cert: e.anchors.Application(t, envName, name),
+		Addr: e.addr, Cert: e.cert(t, name, publicHost),
 		Roots: e.publicCA.Pool(), ServerName: publicHost, Instance: instance,
 	})
 	if err != nil {
@@ -206,7 +285,7 @@ func (e *env) dialAs(t *testing.T, name, instance string) *testclient.Client {
 func (e *env) refusedDial(t *testing.T, name, prefix string) bool {
 	t.Helper()
 	c, err := testclient.Dial(t, testclient.Options{
-		Addr: e.addr, Cert: e.anchors.Application(t, envName, name),
+		Addr: e.addr, Cert: e.cert(t, name, publicHost),
 		Roots: e.publicCA.Pool(), ServerName: publicHost,
 	})
 	if err != nil {
@@ -344,7 +423,7 @@ func TestAClaimedPathAnswers(t *testing.T) {
 	}
 }
 
-// Criterion 2: a path nobody declared answers 404 to a valid key, and 401
+// Criterion 2: a path nobody states answers 404 to a valid key, and 401
 // without one (public-138); so do the reserved paths, a path that only
 // shares a name start with a prefix, and an undeclared path beside a
 // claimed one.
@@ -450,15 +529,17 @@ func TestAmbiguousPathsAnswer400(t *testing.T) {
 	}
 }
 
-// Criterion 3: a claim by another identity is refused, and so are an
-// undeclared prefix, a reserved prefix and a principal that is no application.
+// Criterion 3: a claim by another identity is refused, also when its own
+// certificate states the path, and so are an undeclared prefix, a reserved
+// prefix and a principal that is no application.
 func TestAClaimByAnotherIdentityIsRefused(t *testing.T) {
 	e := start(t, options{})
 	owner := e.dial(t, "qits-onboarding-service")
 	owner.Serve(echo("onboarding"))
 	mustClaim(t, owner, "/onboarding/api/redeem")
 
-	thief := e.dial(t, "qits-githost-goservice")
+	thief := e.mustDialStated(t, "qits-githost-goservice", publicHost, time.Time{}, grantPath(publicHost, "/githost/public", "open"),
+		grantPath(publicHost, "/onboarding", "open"), grantPath(publicHost, "/onboarding/api/redeem", "open"), grantPath(publicHost, "/onboarding/api/redeem/sub", "open"))
 	thief.Serve(echo("thief"))
 	cases := []struct {
 		prefixes []string
@@ -468,6 +549,7 @@ func TestAClaimByAnotherIdentityIsRefused(t *testing.T) {
 		{[]string{"/onboarding/api/redeem/sub"}, routing.HeldByOther},
 		{[]string{"/githost/public", "/onboarding"}, routing.HeldByOther},
 		{[]string{"/githost/other"}, routing.NotDeclared},
+		{[]string{"/githost/public", "/onboarding/api"}, routing.NotDeclared},
 		{[]string{"/q"}, routing.Reserved},
 		{[]string{"/.well-known/x"}, routing.Reserved},
 		{[]string{"/"}, routing.Reserved},
@@ -483,7 +565,7 @@ func TestAClaimByAnotherIdentityIsRefused(t *testing.T) {
 		}
 	}
 	// All or nothing: the refused claim with /githost/public granted nothing.
-	if res, _ := e.get(t, "/githost/public/ping", nil); res.StatusCode != http.StatusServiceUnavailable {
+	if res, _ := e.get(t, "/githost/public/ping", http.Header{"Qits-Key": {e.key(t, publicHost)}}); res.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("a refused claim routed /githost/public: %d", res.StatusCode)
 	}
 	// The owner still serves.
@@ -513,7 +595,9 @@ func TestAClaimByAnotherIdentityIsRefused(t *testing.T) {
 func TestTheRegistrationRefusesAWrongCredential(t *testing.T) {
 	e := start(t, options{})
 	other := testpki.NewCA(t, "another CA")
-	app := "urn:qits:principal:application:qits-onboarding-service"
+	// Each states the path, so only the credential is wrong.
+	path := grantPath(publicHost, "/onboarding/api/redeem", "open")
+	uris := []string{"urn:qits:principal:application:qits-onboarding-service", path}
 	try := func(name string, o testclient.Options) {
 		t.Helper()
 		o.Addr, o.Roots, o.ServerName = e.addr, e.publicCA.Pool(), publicHost
@@ -525,20 +609,22 @@ func TestTheRegistrationRefusesAWrongCredential(t *testing.T) {
 			}
 		}
 	}
-	try("another CA", testclient.Options{Cert: other.Application(t, envName, "qits-onboarding-service")})
-	try("the public certificate's issuer", testclient.Options{Cert: e.publicCA.Application(t, envName, "qits-onboarding-service")})
-	try("expired", testclient.Options{Cert: e.anchors.Issue(t, testpki.Spec{URIs: []string{app}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, Expired: true})})
-	try("no clientAuth", testclient.Options{Cert: e.anchors.Issue(t, testpki.Spec{URIs: []string{app}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})})
+	try("another CA", testclient.Options{Cert: other.Stated(t, envName, "qits-onboarding-service", time.Time{}, 0, path)})
+	try("the public certificate's issuer", testclient.Options{Cert: e.publicCA.Stated(t, envName, "qits-onboarding-service", time.Time{}, 0, path)})
+	try("expired", testclient.Options{Cert: e.anchors.Issue(t, testpki.Spec{URIs: uris, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, Expired: true})})
+	try("no clientAuth", testclient.Options{Cert: e.anchors.Issue(t, testpki.Spec{URIs: uris, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})})
 	try("no certificate", testclient.Options{})
-	try("another protocol", testclient.Options{Cert: e.anchors.Application(t, envName, "qits-onboarding-service"), ALPN: []string{"h2"}})
-	if res, _ := e.get(t, "/onboarding/api/redeem", nil); res.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("after the refused tries the claimed path answered %d, want 503 (granted, not connected)", res.StatusCode)
+	try("another protocol", testclient.Options{Cert: e.cert(t, "qits-onboarding-service", publicHost), ALPN: []string{"h2"}})
+	// Nothing they state is known: no route, and nothing remembered.
+	e.refusedAt(t, "after the refused tries", publicHost, "/onboarding/api/redeem", nil)
+	if res, _ := e.get(t, "/onboarding/api/redeem", http.Header{"Qits-Key": {e.key(t, publicHost)}}); res.StatusCode != http.StatusNotFound {
+		t.Errorf("after the refused tries the path answered %d to a key, want 404", res.StatusCode)
 	}
 }
 
 // Longest prefix wins, and sessions of one principal take turns.
 func TestLongestPrefixAndRoundRobin(t *testing.T) {
-	e := start(t, options{claims: []claims.Endpoint{
+	e := start(t, options{claims: []endpoint{
 		{Principal: githost, Path: "/githost/public"},
 		{Principal: githost, Path: "/githost/public/deep"},
 	}})
@@ -651,9 +737,9 @@ func TestHandOverBetweenTwoTasksFailsNoRequest(t *testing.T) {
 	}
 }
 
-// A new public-ingress task holds a request for a granted prefix until a session
-// claims it; after the window it answers 503 with Retry-After.
-func TestANewTaskHoldsRequestsForGrantedPrefixes(t *testing.T) {
+// A new public-ingress task holds a request until a session claims its path;
+// after the window a path whose service is away answers 503 with Retry-After.
+func TestANewTaskHoldsRequestsUntilTheServiceIsBack(t *testing.T) {
 	e := start(t, options{holdWindow: time.Minute, holdMax: 3 * time.Second})
 	go func() {
 		time.Sleep(300 * time.Millisecond)
@@ -671,11 +757,13 @@ func TestANewTaskHoldsRequestsForGrantedPrefixes(t *testing.T) {
 	}
 
 	late := start(t, options{holdWindow: 0})
-	res, _ = late.get(t, "/githost/public/ping", nil)
+	late.gone(t, "qits-githost-goservice", publicHost, "/githost/public")
+	key := http.Header{"Qits-Key": {late.key(t, publicHost)}}
+	res, _ = late.get(t, "/githost/public/ping", key)
 	if res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Retry-After") == "" {
 		t.Errorf("after the window: %d Retry-After %q", res.StatusCode, res.Header.Get("Retry-After"))
 	}
-	if res, _ := late.get(t, "/nobody", http.Header{"Qits-Key": {late.key(t, publicHost)}}); res.StatusCode != http.StatusNotFound {
+	if res, _ := late.get(t, "/nobody", key); res.StatusCode != http.StatusNotFound {
 		t.Errorf("an undeclared path: %d", res.StatusCode)
 	}
 }
@@ -831,9 +919,9 @@ func TestHeadersThatActOnTheWholeOriginAreDropped(t *testing.T) {
 }
 
 // Criterion 6: an unclaimed path answers 404; a path whose claimer stopped
-// answers 503 with Retry-After, also on a task started after the claimer
-// stopped: the handed-over table, not a live session, says the path is
-// someone's.
+// answers 503 with Retry-After to a valid key, as its certificate's statement
+// is remembered. A task started after the claimer stopped knows nothing of
+// the path.
 func TestAStoppedClaimerAnswers503AndAnUnclaimedPath404(t *testing.T) {
 	e := start(t, options{})
 	c := e.dial(t, "qits-githost-goservice")
@@ -843,9 +931,10 @@ func TestAStoppedClaimerAnswers503AndAnUnclaimedPath404(t *testing.T) {
 		t.Fatalf("claimed: %d", res.StatusCode)
 	}
 	_ = c.Session.Close() // the service stops
+	key := http.Header{"Qits-Key": {e.key(t, publicHost)}}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		res, _ := e.get(t, "/githost/public/ping", nil)
+		res, _ := e.get(t, "/githost/public/ping", key)
 		if res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") != "" {
 			break
 		}
@@ -854,17 +943,18 @@ func TestAStoppedClaimerAnswers503AndAnUnclaimedPath404(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if res, _ := e.get(t, "/nobody/claimed/this", http.Header{"Qits-Key": {e.key(t, publicHost)}}); res.StatusCode != http.StatusNotFound {
+	if res, _ := e.get(t, "/nobody/claimed/this", key); res.StatusCode != http.StatusNotFound {
 		t.Errorf("an unclaimed path answered %d", res.StatusCode)
 	}
 
 	e.stop()
 	restarted := start(t, options{publicCA: e.publicCA, anchors: e.anchors})
-	if res, _ := restarted.get(t, "/githost/public/ping", nil); res.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("after a restart the stopped claimer's path answered %d", res.StatusCode)
-	}
-	if res, _ := restarted.get(t, "/nobody/claimed/this", http.Header{"Qits-Key": {restarted.key(t, publicHost)}}); res.StatusCode != http.StatusNotFound {
-		t.Errorf("after a restart an unclaimed path answered %d", res.StatusCode)
+	key = http.Header{"Qits-Key": {restarted.key(t, publicHost)}}
+	for _, p := range []string{"/githost/public/ping", "/nobody/claimed/this"} {
+		restarted.refusedAt(t, "after a restart "+p, publicHost, p, nil)
+		if res, _ := restarted.get(t, p, key); res.StatusCode != http.StatusNotFound {
+			t.Errorf("after a restart %s answered %d to a key", p, res.StatusCode)
+		}
 	}
 }
 
@@ -872,6 +962,7 @@ func TestAStoppedClaimerAnswers503AndAnUnclaimedPath404(t *testing.T) {
 // not connected.
 func TestAServiceCannotClaimAPathItDidNotDeclare(t *testing.T) {
 	e := start(t, options{})
+	e.gone(t, "qits-onboarding-service", publicHost, "/onboarding/api/redeem")
 	thief := e.dial(t, "qits-githost-goservice")
 	thief.Serve(echo("thief"))
 	for _, p := range []string{"/onboarding/api/redeem", "/onboarding/api/redeem/x", "/onboarding"} {
@@ -879,11 +970,11 @@ func TestAServiceCannotClaimAPathItDidNotDeclare(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m.Op != "refused" || m.Reason != routing.HeldByOther {
+		if m.Op != "refused" || m.Reason != routing.NotDeclared {
 			t.Errorf("claim %s: %+v", p, m)
 		}
 	}
-	if res, _ := e.get(t, "/onboarding/api/redeem", nil); res.StatusCode != http.StatusServiceUnavailable {
+	if res, _ := e.get(t, "/onboarding/api/redeem", http.Header{"Qits-Key": {e.key(t, publicHost)}}); res.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("the owner's path answered %d after the refused claims", res.StatusCode)
 	}
 }
@@ -942,19 +1033,38 @@ func TestAStoppingTaskSaysGoawayAndTheClaimMovesOn(t *testing.T) {
 	}
 }
 
-// An application with no prefix in the table holds no session, even with a
-// good workload certificate: its claim is refused and the session ends.
-func TestAnApplicationOutsideTheTableHoldsNoSession(t *testing.T) {
+// An application whose certificate states nothing holds no session, even with
+// a good workload certificate: its claim is refused and the session ends. So
+// it is with a session of the same application beside it whose certificate
+// states the path: the unstated one gains nothing from it, and takes nothing.
+func TestACertificateThatStatesNothingHoldsNoSession(t *testing.T) {
 	e := start(t, options{})
-	c := e.dial(t, "qits-stranger-service")
-	m, err := c.Claim("/stranger")
-	if err != nil || m.Op != "refused" || m.Reason != routing.NotDeclared {
-		t.Fatalf("%+v %v", m, err)
+	refused := func(name, path string) {
+		t.Helper()
+		c := e.mustDialStated(t, name, publicHost, time.Time{}) // no URI name
+		refusedClaim(t, c, routing.NotDeclared, path)
+		if !closes(c, 3*time.Second) {
+			t.Fatalf("%s: the session stayed open", name)
+		}
+		for _, r := range e.registry.Routes() {
+			if r.Sessions != 1 || r.Prefix != "/githost/public" {
+				t.Fatalf("%s: a route %+v", name, r)
+			}
+		}
 	}
-	select {
-	case <-c.Session.CloseChan():
-	case <-time.After(3 * time.Second):
-		t.Fatal("the session stayed open")
+	refused("qits-stranger-service", "/stranger")
+	refused("qits-githost-goservice", "/githost/public")
+	e.refusedAt(t, "a path nobody states", publicHost, "/githost/public", nil)
+	if paths := e.book.Paths(); len(paths) != 0 {
+		t.Fatalf("paths nobody states: %+v", paths)
+	}
+
+	c := e.dial(t, "qits-githost-goservice")
+	c.Serve(echo("stated"))
+	mustClaim(t, c, "/githost/public")
+	refused("qits-githost-goservice", "/githost/public")
+	if res, body := e.get(t, "/githost/public/x", nil); res.StatusCode != http.StatusOK || !strings.Contains(body, `"stated"`) {
+		t.Fatalf("the stated session's path: %d %s", res.StatusCode, body)
 	}
 }
 
@@ -1007,7 +1117,7 @@ func TestHandOversAndRefusalsAreLogged(t *testing.T) {
 	if len(h) != 1 || h[0]["level"] != "INFO" || h[0]["from"] != "task-a" || h[0]["to"] != "task-b" || h[0]["prefix"] != "/githost/public" {
 		t.Fatalf("hand-over lines: %v", h)
 	}
-	thief := e.dialAs(t, "qits-onboarding-service", "task-x")
+	thief := e.mustDialStated(t, "qits-onboarding-service", publicHost, time.Time{}, grantPath(publicHost, "/githost/public", "open"))
 	if m, _ := thief.Claim("/githost/public"); m.Reason != routing.HeldByOther {
 		t.Fatalf("%+v", m)
 	}
@@ -1034,7 +1144,7 @@ func TestHandOversAndRefusalsAreLogged(t *testing.T) {
 func TestEveryLogLineCarriesTheCertificateSerial(t *testing.T) {
 	lines := &logLines{}
 	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
-	cert := e.anchors.Application(t, envName, "qits-githost-goservice")
+	cert := e.cert(t, "qits-githost-goservice", publicHost)
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
@@ -1047,7 +1157,7 @@ func TestEveryLogLineCarriesTheCertificateSerial(t *testing.T) {
 	}
 	c.Serve(echo("g"))
 	mustClaim(t, c, "/githost/public")
-	if m, _ := c.Claim("/onboarding/api/redeem"); m.Reason != routing.HeldByOther {
+	if m, _ := c.Claim("/onboarding/api/redeem"); m.Reason != routing.NotDeclared {
 		t.Fatalf("%+v", m)
 	}
 	if err := c.Release(context.Background()); err != nil {

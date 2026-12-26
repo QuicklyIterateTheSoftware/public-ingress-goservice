@@ -4,10 +4,10 @@
 // application's newest certificate, the conflicts of two applications over
 // one path, and which hosts have a session now.
 //
-// A session whose certificate states anything is judged by its certificate
-// alone (routing.Session.Stated); one whose certificate states nothing by the
-// endpoint table, as before. Everything here is per host: an application's
-// statement on one host says nothing about another.
+// A session is judged by its own certificate alone (routing.Session.Stated and
+// Grant): one that states nothing may hold no session and counts for nothing
+// here. Everything here is per host: an application's statement on one host
+// says nothing about another.
 //
 // Memory is bounded: the live statements by the sessions (config.Budget
 // counts one statement per session), the remembered ones by MaxRemembered,
@@ -16,6 +16,7 @@ package grants
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -52,10 +53,8 @@ const (
 // Book is the certificates' statements. The zero Book is ready; a nil Book
 // knows no statement. Safe for concurrent use.
 type Book struct {
-	// Table is the endpoint table, nil without one.
-	Table *claims.Table
 	// Hosts, when not nil, is kept as the hosts that share the limits
-	// (package fair): the table's and those with a session now.
+	// (package fair): those with a session now.
 	Hosts *fair.Hosts
 	// Keys, when not nil, forgets an issuer whose newer certificate no
 	// longer names it one.
@@ -92,32 +91,16 @@ func (b *Book) now() time.Time {
 }
 
 // MayHold tells whether s may hold a session on its host: its certificate
-// grants paths there, or, for one that states nothing, the table declares
-// its application there.
+// grants paths there.
 func (b *Book) MayHold(s *routing.Session) bool {
-	if s.Stated {
-		return s.Grant.Host == s.Host && !s.Grant.Empty()
-	}
-	var t *claims.Table
-	if b != nil {
-		t = b.Table
-	}
-	return t.Declares(s.Host, s.Principal)
+	return s.Stated && s.Grant.Host == s.Host && !s.Grant.Empty()
 }
 
 // IsIssuer tells whether s may send download keys' public keys and ended
 // key ids for its host: its certificate names it an issuer of that host and
-// no newer certificate of its application there says otherwise, or, for one
-// that states nothing, the table names it (and no newer certificate says
-// otherwise either).
+// no newer certificate of its application there says otherwise.
 func (b *Book) IsIssuer(s *routing.Session) bool {
-	if b == nil {
-		return false
-	}
-	switch {
-	case !s.Stated && !b.Table.IsIssuer(s.Host, s.Principal):
-		return false
-	case s.Stated && (!s.Grant.Issuer || s.Grant.Host != s.Host || s.Grant.Empty()):
+	if b == nil || !s.Grant.Issuer || !b.MayHold(s) {
 		return false
 	}
 	b.mu.Lock()
@@ -162,7 +145,7 @@ func (b *Book) Join(s *routing.Session) {
 	b.Hosts.Set(hosts)
 	at := keys.Issuer{Host: s.Host, Principal: s.Principal}
 	switch {
-	case newest && s.Stated && !s.Grant.Issuer:
+	case newest && !s.Grant.Issuer:
 		b.Keys.Forget(at)
 	case b.IsIssuer(s):
 		// What the issuer sent lives as long as its latest certificate.
@@ -205,33 +188,15 @@ func (b *Book) Leave(s *routing.Session) {
 	b.Hosts.Set(hosts)
 }
 
-// hostsLocked are the table's hosts and those with a session. The caller
-// holds mu.
+// hostsLocked are the hosts with a session now. The caller holds mu.
 func (b *Book) hostsLocked() []string {
-	out := b.Table.Names()
-	for h := range b.perHost {
-		out = append(out, h)
-	}
-	return out
-}
-
-// LiveHosts are the hosts with a session now and the table's: those that
-// share the limits.
-func (b *Book) LiveHosts() []string {
-	if b == nil {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return slices.Compact(slices.Sorted(slices.Values(b.hostsLocked())))
+	return slices.Collect(maps.Keys(b.perHost))
 }
 
 // rememberLocked remembers s's statement if its certificate is the newest of
-// its application on its host, and tells whether it is. The caller holds mu.
+// its application on its host, and tells whether it is. s may hold a session
+// (MayHold). The caller holds mu.
 func (b *Book) rememberLocked(s *routing.Session) bool {
-	if !s.Stated || s.Grant.Empty() || s.Grant.Host != s.Host {
-		return false
-	}
 	now := b.now()
 	b.pruneLocked(now)
 	k := appKey{s.Host, s.Principal}
@@ -315,10 +280,8 @@ func (b *Book) Remembered(host, p string) bool {
 // longest path covering p that the certificates of its live sessions on host
 // state, claimed or not, and claims.AccessKey when two of them differ there.
 // What is remembered of a certificate of holder with no live session counts
-// as key: memory never opens a path. A session whose certificate states
-// nothing counts with its table endpoints. Another application's statements
-// never count. With no statement at all it is the table's access, as before
-// certificates stated anything.
+// as key: memory never opens a path. Another application's statements never
+// count. A path that no statement covers is claims.AccessNone.
 func (b *Book) Access(host, p, holder string) string {
 	if b == nil {
 		return claims.AccessNone
@@ -326,7 +289,7 @@ func (b *Book) Access(host, p, holder string) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	k := appKey{host, holder}
-	best, access, stated := -1, claims.AccessNone, false
+	best, access := -1, claims.AccessNone
 	consider := func(path, a string) {
 		if !routing.Covers(path, p) {
 			return
@@ -339,32 +302,15 @@ func (b *Book) Access(host, p, holder string) string {
 		}
 	}
 	serials := map[string]bool{}
-	tableToo := false
 	for s := range b.live[k] {
 		serials[s.Serial] = true
-		if !s.Stated {
-			tableToo = true
-			continue
-		}
-		stated = true
 		for _, path := range s.Grant.Paths {
 			consider(path.Path, path.Access)
 		}
 	}
 	if m := b.memory[k]; m != nil && b.now().Before(m.until) && !serials[m.serial] {
-		stated = true
 		for _, path := range m.paths {
 			consider(path, claims.AccessKey)
-		}
-	}
-	if !stated {
-		return b.Table.Access(host, p)
-	}
-	if tableToo {
-		for _, e := range b.Table.Endpoints(host) {
-			if e.Principal == holder {
-				consider(e.Path, cmp.Or(e.Access, claims.AccessOpen))
-			}
 		}
 	}
 	return access
@@ -398,10 +344,8 @@ func (b *Book) Paths() []Path {
 	}
 	for k, sessions := range b.live {
 		for s := range sessions {
-			if s.Stated {
-				for _, p := range s.Grant.Paths {
-					add(k.host, p.Path, k.principal).Live = true
-				}
+			for _, p := range s.Grant.Paths {
+				add(k.host, p.Path, k.principal).Live = true
 			}
 		}
 	}

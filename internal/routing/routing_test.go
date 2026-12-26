@@ -3,7 +3,6 @@ package routing
 import (
 	"net"
 	"slices"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -38,19 +37,38 @@ func TestPrefixRules(t *testing.T) {
 	}
 }
 
-func session(principal string) *Session {
-	return &Session{ID: principal, Host: "one", Principal: principal, Open: func() (net.Conn, error) { return nil, net.ErrClosed }}
+// The certificates' statements reserve exactly what a claim may not have.
+func TestTheReservedPrefixesAreThoseOfTheStatements(t *testing.T) {
+	for _, p := range append([]string{"/", "/q/x", "/auth/callback", "/authors", "/tokens", "/a/auth", "/idps"}, reserved...) {
+		if IsReserved(p) != publicgrant.IsReserved(p) {
+			t.Errorf("%s: reserved here %v, in a statement %v", p, IsReserved(p), !IsReserved(p))
+		}
+	}
+	for _, p := range []string{"/q", "/.well-known", "/auth", "/idp", "/authorize", "/token", "/oauth", "/oauth2", "/oidc"} {
+		if !IsReserved(p) || !IsReserved(p+"/x") {
+			t.Errorf("%s is not reserved", p)
+		}
+	}
 }
 
-func all(string, string, string) bool { return true }
+// session is one of principal on the host one whose certificate states paths
+// there.
+func session(principal string, paths ...string) *Session {
+	return sessionOn("one", principal, paths...)
+}
 
-func TestClaimReleaseRevoke(t *testing.T) {
-	r := NewRegistry()
-	a1, a2, b := session("application:a"), session("application:a"), session("application:b")
-	if _, reason, ok := r.Claim(a1, []string{"/a"}); ok || reason != NotDeclared {
-		t.Fatal("a claim before any table was installed")
+func sessionOn(host, principal string, paths ...string) *Session {
+	g := publicgrant.Grant{Host: host}
+	for _, p := range paths {
+		g.Paths = append(g.Paths, publicgrant.Path{Path: p, Access: publicgrant.AccessOpen})
 	}
-	r.SetTable(1, all)
+	return &Session{ID: principal, Host: host, Principal: principal, Stated: true, Grant: g,
+		Open: func() (net.Conn, error) { return nil, net.ErrClosed }}
+}
+
+func TestClaimReleaseRemove(t *testing.T) {
+	r := NewRegistry()
+	a1, a2, b := session("application:a", "/a"), session("application:a", "/a"), session("application:b", "/a", "/a/x", "/b")
 	if _, _, ok := r.Claim(a1, []string{"/a"}); !ok {
 		t.Fatal("first claim refused")
 	}
@@ -78,53 +96,15 @@ func TestClaimReleaseRevoke(t *testing.T) {
 	if _, _, ok := r.Claim(a1, []string{"/a"}); ok {
 		t.Fatal("a draining session claimed again")
 	}
-	lost, applied := r.SetTable(2, func(string, string, string) bool { return false })
-	if !applied || len(lost[a2]) != 1 {
-		t.Fatalf("revoke: %v", lost)
-	}
-	if _, _, ok := r.Pick("one", "/a"); ok {
-		t.Fatal("a revoked prefix routes")
-	}
-	if _, applied := r.SetTable(1, all); applied || r.Seq() != 2 {
-		t.Fatal("a stale delivery replaced a newer fetch")
-	}
-	if _, _, ok := r.Claim(b, []string{"/a"}); ok {
-		t.Fatal("a claim against an older table was installed")
+	if _, reason, ok := r.Claim(b, []string{"/a"}); ok || reason != HeldByOther {
+		t.Fatalf("a held prefix: %q %v", reason, ok)
 	}
 	r.Remove(a2)
-	r.SetTable(3, all)
+	if _, _, ok := r.Pick("one", "/a"); ok {
+		t.Fatal("a removed session's prefix routes")
+	}
 	if _, _, ok := r.Claim(b, []string{"/a"}); !ok {
 		t.Fatal("a free prefix was refused")
-	}
-}
-
-// Claims racing table changes: once a table without the grant is in force,
-// the prefix is never installed, whatever the order.
-func TestAClaimNeverOutlivesItsGrant(t *testing.T) {
-	for round := range 200 {
-		r := NewRegistry()
-		r.SetTable(1, all)
-		var wg sync.WaitGroup
-		sessions := make([]*Session, 8)
-		for i := range sessions {
-			sessions[i] = session("application:a")
-			wg.Add(1)
-			go func(s *Session) {
-				defer wg.Done()
-				for range 20 {
-					r.Claim(s, []string{"/a"})
-				}
-			}(sessions[i])
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r.SetTable(2, func(string, string, string) bool { return false })
-		}()
-		wg.Wait()
-		if _, s, ok := r.Pick("one", "/a"); ok {
-			t.Fatalf("round %d: %s still holds /a after its grant was withdrawn", round, s.ID)
-		}
 	}
 }
 
@@ -133,11 +113,7 @@ func TestAClaimNeverOutlivesItsGrant(t *testing.T) {
 // other.
 func TestHostsShareNoRoute(t *testing.T) {
 	r := NewRegistry()
-	r.SetTable(1, func(host, principal, prefix string) bool {
-		return host == "one" && principal == "application:a" || host == "two" && principal == "application:b"
-	})
-	a, b := session("application:a"), session("application:b")
-	b.Host = "two"
+	a, b := session("application:a", "/x", "/only-one"), sessionOn("two", "application:b", "/x")
 	for _, s := range []*Session{a, b} {
 		if p, reason, ok := r.Claim(s, []string{"/x"}); !ok {
 			t.Fatalf("%s: %s %s", s.Host, p, reason)
@@ -163,8 +139,8 @@ func TestHostsShareNoRoute(t *testing.T) {
 	if len(r.Holders("one", "/x")) != 1 || len(r.Holders("two", "/only-one")) != 0 {
 		t.Fatal("Holders mixes the hosts")
 	}
-	// The same application on a host the table does not give it.
-	stray := session("application:a")
+	// The same application on a host its certificate does not state.
+	stray := session("application:a", "/x")
 	stray.Host = "two"
 	if _, reason, ok := r.Claim(stray, []string{"/x"}); ok || reason != NotDeclared {
 		t.Fatalf("a claim on another host: %q %v", reason, ok)
@@ -183,7 +159,6 @@ func TestHostsShareNoRoute(t *testing.T) {
 func TestSinceSurvivesAHandOverAndEndsWithAGap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := NewRegistry()
-		r.SetTable(1, all)
 		start := time.Now()
 		at := func(want time.Duration, sessions int) {
 			t.Helper()
@@ -193,7 +168,7 @@ func TestSinceSurvivesAHandOverAndEndsWithAGap(t *testing.T) {
 				t.Fatalf("after %s: %+v, want %d sessions since %s", time.Since(start), live, sessions, want)
 			}
 		}
-		old, next, last := session("application:a"), session("application:a"), session("application:a")
+		old, next, last := session("application:a", "/a"), session("application:a", "/a"), session("application:a", "/a")
 		r.Claim(old, []string{"/a"})
 		time.Sleep(time.Minute)
 		r.Claim(old, []string{"/a"}) // the only session claims again
@@ -214,26 +189,28 @@ func TestSinceSurvivesAHandOverAndEndsWithAGap(t *testing.T) {
 	})
 }
 
-// A session whose certificate states anything claims exactly what it states
-// on its own host, whatever the table says; one whose statement is broken
-// (an empty grant) claims nothing. A table change never takes what a
-// certificate states.
+// A session claims exactly what its certificate states on its own host; one
+// whose certificate states nothing, or whose statement is broken (an empty
+// grant), claims nothing, also beside a stated session of its application.
 func TestACertificateStatementDecidesItsClaims(t *testing.T) {
 	r := NewRegistry()
-	r.SetTable(1, func(host, principal, prefix string) bool { return prefix == "/table" })
 	s := session("application:a")
 	s.Stated, s.Grant = true, publicgrant.Grant{Host: "one", Paths: []publicgrant.Path{{Path: "/cert", Access: publicgrant.AccessKey, Cookies: []string{"c"}}}}
-	if _, reason, ok := r.Claim(s, []string{"/table"}); ok || reason != NotDeclared {
-		t.Fatalf("the table's path: %v %s", ok, reason)
+	if p, reason, ok := r.Claim(s, []string{"/cert", "/other"}); ok || reason != NotDeclared || p != "/other" {
+		t.Fatalf("a path not stated: %s %v %s", p, ok, reason)
 	}
 	if _, _, ok := r.Claim(s, []string{"/cert"}); !ok {
 		t.Fatal("the stated path refused")
 	}
-	if p, ok := s.StatedPath("/cert"); !ok || p.Cookies[0] != "c" || s.Source() != SourceCertificate {
+	if p, ok := s.StatedPath("/cert"); !ok || p.Cookies[0] != "c" {
 		t.Errorf("StatedPath %+v %v", p, ok)
 	}
-	if lost, _ := r.SetTable(2, func(string, string, string) bool { return false }); len(lost) != 0 {
-		t.Errorf("a table change took %v", lost)
+	unstated := &Session{Host: "one", Principal: "application:a"}
+	if _, reason, ok := r.Claim(unstated, []string{"/cert"}); ok || reason != NotDeclared {
+		t.Errorf("a certificate that states nothing claimed beside a stated one: %v %s", ok, reason)
+	}
+	if n := len(r.Holders("one", "/cert")); n != 1 {
+		t.Errorf("%d sessions hold /cert, want the stated one alone", n)
 	}
 	if prefix, holder, ok := r.Holder("one", "/cert/x"); !ok || prefix != "/cert" || holder != "application:a" {
 		t.Errorf("Holder: %s %s %v", prefix, holder, ok)
@@ -246,7 +223,7 @@ func TestACertificateStatementDecidesItsClaims(t *testing.T) {
 	}
 	broken := session("application:b")
 	broken.Stated = true
-	if _, reason, ok := r.Claim(broken, []string{"/table"}); ok || reason != NotDeclared {
+	if _, reason, ok := r.Claim(broken, []string{"/x"}); ok || reason != NotDeclared {
 		t.Errorf("a broken statement claimed: %v %s", ok, reason)
 	}
 	// Another host's statement grants nothing here.

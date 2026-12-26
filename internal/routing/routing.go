@@ -8,9 +8,8 @@
 // boundary. Sessions of one principal share a prefix, round-robin; a session
 // of another principal cannot claim a prefix that overlaps a held one.
 //
-// What a session may claim comes from one of two sources (qits-5263): its
-// workload certificate, when that states anything (Session.Stated), and the
-// endpoint table otherwise.
+// What a session may claim is what its workload certificate states
+// (qits-5263, Session.Stated and Grant), and nothing else.
 package routing
 
 import (
@@ -40,14 +39,11 @@ const (
 var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
 
 // reserved are prefixes no service may claim, nor a prefix under them,
-// whatever the endpoint table says: public-ingress's own (/q, /.well-known), and
+// whatever its certificate states: public-ingress's own (/q, /.well-known), and
 // those that carry platform meaning for sign-in (/auth, /idp, /authorize,
 // /token, /oauth, /oauth2, /oidc), so a redirect target under one of them
 // on the public host is never a claimant's.
 var reserved = []string{"/q", "/.well-known", "/auth", "/idp", "/authorize", "/token", "/oauth", "/oauth2", "/oidc"}
-
-// ReservedPrefixes lists the reserved prefixes ("/" besides).
-func ReservedPrefixes() []string { return append([]string(nil), reserved...) }
 
 // IsReserved tells whether p is "/", one of the reserved prefixes, or
 // under one.
@@ -102,7 +98,7 @@ type Session struct {
 	// ID tells sessions apart in logs.
 	ID string
 	// Host is the one host the session registers on: the server name of
-	// its TLS connection, one of the endpoint table's.
+	// its TLS connection, a served one (package hosts).
 	Host string
 	// Principal is "application:<name>", from the client certificate.
 	Principal string
@@ -112,10 +108,10 @@ type Session struct {
 	// Open opens a stream to the service: one public request.
 	Open func() (net.Conn, error)
 	// Stated tells that the workload certificate states what the service
-	// may publish (package publicgrant). Then Grant alone decides its claims,
-	// its cookies and the access of its paths, and the table is never asked,
-	// not even when Grant is empty: a statement that is broken, of another
-	// host or another domain grants nothing. Neither changes after the
+	// may publish (package publicgrant). Grant alone decides its claims, its
+	// cookies and the access of its paths. It is empty, and grants nothing,
+	// for a certificate that states nothing and for a statement that is
+	// broken, of another host or another domain. Neither changes after the
 	// session started.
 	Stated bool
 	Grant  publicgrant.Grant
@@ -136,20 +132,9 @@ type Session struct {
 	droppedHeaders atomic.Int64
 }
 
-// Source names where what s may claim comes from, for logs: "certificate"
-// or "table".
-func (s *Session) Source() string {
-	if s.Stated {
-		return SourceCertificate
-	}
-	return SourceTable
-}
-
-// The sources of what a session may claim.
-const (
-	SourceCertificate = "certificate"
-	SourceTable       = "table"
-)
+// SourceCertificate is the source of what a session may claim, as the log and
+// the status name it: its workload certificate.
+const SourceCertificate = "certificate"
 
 // StatedPath is the path entry of exactly prefix in s's certificate.
 func (s *Session) StatedPath(prefix string) (publicgrant.Path, bool) {
@@ -205,35 +190,26 @@ func (s *Session) SetLabel(l Label) {
 	s.label = l
 }
 
-// Grants tells whether the endpoint table gives prefix on host to principal.
-type Grants func(host, principal, prefix string) bool
-
 // route is one prefix of one host.
 type route struct{ host, prefix string }
 
-// Registry is the live route table. It also holds the endpoint table in force,
-// so a claim is checked and installed in one step, and a table change and a
-// claim never interleave: a route the table in force does not grant is never
-// installed and never stays installed.
+// Registry is the live routes. A claim is checked and installed in one step,
+// so two claims never interleave.
 type Registry struct {
-	mu       sync.Mutex
-	sessions map[*Session]bool
-	routes   map[route][]*Session
-	next     map[route]int
-	since    map[route]time.Time // when each route last went live
-	changed  chan struct{}
-	seq      uint64
-	grants   Grants
+	mu      sync.Mutex
+	routes  map[route][]*Session
+	next    map[route]int
+	since   map[route]time.Time // when each route last went live
+	changed chan struct{}
 }
 
 // NewRegistry returns an empty registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		sessions: map[*Session]bool{},
-		routes:   map[route][]*Session{},
-		next:     map[route]int{},
-		since:    map[route]time.Time{},
-		changed:  make(chan struct{}),
+		routes:  map[route][]*Session{},
+		next:    map[route]int{},
+		since:   map[route]time.Time{},
+		changed: make(chan struct{}),
 	}
 }
 
@@ -262,24 +238,11 @@ func (r *Registry) signal() {
 	r.changed = make(chan struct{})
 }
 
-// granted tells whether s may claim prefix: its certificate's statement when
-// it states anything, else the endpoint table in force. The caller holds mu.
-func (r *Registry) granted(s *Session, prefix string) bool {
-	if s.Stated {
-		_, ok := s.StatedPath(prefix)
-		return ok
-	}
-	return r.grants != nil && r.grants(s.Host, s.Principal, prefix)
-}
-
 // Claim gives s exactly the prefixes, replacing what it held, all or none.
-// It checks each prefix against what s may claim (its certificate's
-// statement, else the endpoint table in force, SetTable) under the same lock
-// that installs it: a prefix not granted to the session on its host is
-// refused with NotDeclared. A
-// prefix that overlaps one a session of another principal holds on that host
-// is refused with HeldByOther. A draining
-// session claims nothing (reason "").
+// A prefix that s's certificate does not state for its host is refused with
+// NotDeclared. A prefix that overlaps one a session of another principal
+// holds on that host is refused with HeldByOther. A draining session claims
+// nothing (reason "").
 func (r *Registry) Claim(s *Session, prefixes []string) (refused, reason string, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -287,7 +250,7 @@ func (r *Registry) Claim(s *Session, prefixes []string) (refused, reason string,
 		return "", "", false
 	}
 	for _, p := range prefixes {
-		if !r.granted(s, p) {
+		if _, stated := s.StatedPath(p); !stated {
 			return p, NotDeclared, false
 		}
 	}
@@ -305,36 +268,12 @@ func (r *Registry) Claim(s *Session, prefixes []string) (refused, reason string,
 	}
 	r.unroute(s)
 	s.prefixes = append([]string(nil), prefixes...)
-	r.sessions[s] = true
 	for _, p := range s.prefixes {
 		at := route{s.Host, p}
 		r.routes[at] = append(r.routes[at], s)
 	}
 	r.signal()
 	return "", "", true
-}
-
-// Seq is the fetch sequence of the endpoint table in force; 0 before the first.
-func (r *Registry) Seq() uint64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.seq
-}
-
-// SetTable puts the endpoint table of fetch sequence seq in force and, under the
-// same lock, drops every installed route it does not grant. Tables are
-// ordered by the order they were fetched (claims.Keeper's seq), never by the
-// table's own version, which may go down. A call with a seq not above the one
-// in force is a stale delivery and is ignored (applied reports false). It
-// returns what each session lost.
-func (r *Registry) SetTable(seq uint64, grants Grants) (lost map[*Session][]string, applied bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.grants != nil && seq <= r.seq {
-		return nil, false
-	}
-	r.seq, r.grants = seq, grants
-	return r.revoke(grants), true
 }
 
 // Release stops sending new requests to s; running ones finish.
@@ -351,7 +290,6 @@ func (r *Registry) Remove(s *Session) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.unroute(s)
-	delete(r.sessions, s)
 	r.signal()
 }
 
@@ -373,44 +311,7 @@ func (r *Registry) unroute(s *Session) {
 			r.routes[at] = list
 		}
 	}
-	if !s.draining {
-		// Keep the claimed set for a later Revoke; only routes change.
-		return
-	}
 	s.prefixes = nil
-}
-
-// revoke drops every route whose prefix grants no longer gives to the
-// session's principal. The caller holds mu.
-func (r *Registry) revoke(granted Grants) map[*Session][]string {
-	lost := map[*Session][]string{}
-	for s := range r.sessions {
-		if s.Stated {
-			// The table does not decide what a certificate states.
-			continue
-		}
-		var keep []string
-		for _, p := range s.prefixes {
-			if granted(s.Host, s.Principal, p) {
-				keep = append(keep, p)
-			} else {
-				lost[s] = append(lost[s], p)
-			}
-		}
-		if len(lost[s]) == 0 {
-			continue
-		}
-		r.unroute(s)
-		s.prefixes = keep
-		for _, p := range keep {
-			at := route{s.Host, p}
-			r.routes[at] = append(r.routes[at], s)
-		}
-	}
-	if len(lost) > 0 {
-		r.signal()
-	}
-	return lost
 }
 
 // Pick finds the session for a request path on host: the longest claimed
@@ -490,11 +391,4 @@ func (r *Registry) Routes() []Live {
 		out = append(out, Live{Host: at.host, Prefix: at.prefix, Principal: list[0].Principal, Since: r.since[at], Sessions: len(list)})
 	}
 	return out
-}
-
-// Prefixes is what s holds now.
-func (r *Registry) Prefixes(s *Session) []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]string(nil), s.prefixes...)
 }

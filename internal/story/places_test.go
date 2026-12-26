@@ -12,8 +12,6 @@ import (
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
-
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 )
 
 type builderWriter struct{ b *strings.Builder }
@@ -176,7 +174,7 @@ var pollService = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) 
 })
 
 func threeApps(t *testing.T, h http.Handler) *env {
-	e := start(t, options{claims: []claims.Endpoint{
+	e := start(t, options{claims: []endpoint{
 		{Principal: onboarding, Path: "/onboarding/api/redeem"},
 		{Principal: githost, Path: "/githost/public"},
 		{Principal: "application:third", Path: "/third"},

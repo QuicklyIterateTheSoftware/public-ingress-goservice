@@ -25,7 +25,7 @@ import (
 func (e *env) rawSession(t *testing.T, name string) *tls.Conn {
 	t.Helper()
 	c, err := tls.Dial("tcp", e.addr, &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: e.publicCA.Pool(),
-		ServerName: publicHost, Certificates: []tls.Certificate{e.anchors.Application(t, envName, name)},
+		ServerName: publicHost, Certificates: []tls.Certificate{e.cert(t, name, publicHost)},
 		NextProtos: []string{register.ALPN}})
 	if err != nil {
 		t.Fatal(err)
@@ -774,26 +774,40 @@ func TestAFloodDoesNotHideAChangedClaim(t *testing.T) {
 }
 
 // The requests held after a start, waiting for a session, are capped at
-// MaxRequests: one more answers 503 at once.
+// MaxRequests: one more answers at once, 503 for a path whose service is
+// away, and 401 without a valid key for one that nothing knows.
 func TestHeldRequestsAreCapped(t *testing.T) {
 	e := start(t, options{maxRequests: 4, maxPerSession: 2, holdWindow: time.Minute, holdMax: 2 * time.Second,
 		sharedSources: true}) // the cap of all, not that of one address
-	var fast atomic.Int32
-	var wg sync.WaitGroup
-	for range 6 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			began := time.Now()
-			res, _ := e.get(t, "/githost/public/x", nil)
-			if res.StatusCode == http.StatusServiceUnavailable && time.Since(began) < time.Second {
-				fast.Add(1)
-			}
-		}()
-	}
-	wg.Wait()
-	if fast.Load() != 2 {
-		t.Fatalf("%d of 6 requests answered 503 at once, want the 2 beyond the cap of 4", fast.Load())
+	e.gone(t, "qits-githost-goservice", publicHost, "/githost/public")
+	for _, tc := range []struct {
+		path   string
+		header http.Header
+		want   int
+	}{
+		{"/githost/public/x", http.Header{"Qits-Key": {e.key(t, publicHost)}}, http.StatusServiceUnavailable},
+		{"/nobody", nil, http.StatusUnauthorized},
+	} {
+		var fast, all atomic.Int32
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				began := time.Now()
+				res, _ := e.get(t, tc.path, tc.header)
+				if res.StatusCode == tc.want {
+					all.Add(1)
+					if time.Since(began) < time.Second {
+						fast.Add(1)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if fast.Load() != 2 || all.Load() != 6 {
+			t.Fatalf("%s: %d of 6 requests answered %d, %d of them at once, want the 2 beyond the cap of 4", tc.path, all.Load(), tc.want, fast.Load())
+		}
 	}
 }
 

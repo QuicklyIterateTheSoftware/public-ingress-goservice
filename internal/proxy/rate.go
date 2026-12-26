@@ -65,7 +65,7 @@ func (a *addrRates) allow(sources []string, host string, now time.Time) bool {
 }
 
 // allowOn is allow for a host that shares the limits (shares: it has a
-// session now, or is the table's) or not. The hosts that do not share them
+// session now) or not. The hosts that do not share them
 // (any name a stranger puts in SNI under the certificate's domain) share one
 // overflow bucket per level, so their number holds no memory.
 func (a *addrRates) allowOn(sources []string, host string, shares bool, now time.Time) bool {

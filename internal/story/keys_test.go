@@ -22,8 +22,8 @@ import (
 	"qits.wohlben.eu/qits-integrations-golib/publicclaim"
 )
 
-// Download keys (public-138, as qits-public's qits-5197): a path the table
-// does not grant as open on a host answers only to a valid key of an issuer
+// Download keys (public-138, as qits-public's qits-5197): a path that its
+// holder's certificate does not state as open answers only to a valid key of an issuer
 // of that host, before any service is asked.
 
 const keyBody = "401 a valid key is required\n"
@@ -35,13 +35,13 @@ const keyBody = "401 a valid key is required\n"
 // issuer there.
 func keyHosts() options {
 	return options{
-		claims: []claims.Endpoint{
+		claims: []endpoint{
 			{Principal: onboarding, Path: "/onboarding"},
 			{Principal: onboarding, Path: "/onboarding/key", Access: claims.AccessKey},
 			{Principal: githost, Path: "/githost/public"},
 		},
 		issuers: []string{onboarding},
-		more: []claims.Host{{Host: nodesHost, Project: "nodes", Issuers: []string{control}, Endpoints: []claims.Endpoint{
+		more: []site{{Host: nodesHost, Issuers: []string{control}, Endpoints: []endpoint{
 			{Principal: control, Path: "/join", Access: claims.AccessOpen},
 			{Principal: control, Path: "/join/sh", Access: claims.AccessKey},
 			{Principal: onboarding, Path: "/onboard"},
@@ -439,12 +439,20 @@ func TestAKeyOfAnotherHostsIssuerIsRefused(t *testing.T) {
 // decides, whether or not a session holds them.
 func TestNestedEndpointsOpenAndKeyTheLongestDecides(t *testing.T) {
 	e := start(t, keyHosts())
-	// Before any session: /join answers 503, /join/sh 401 without a key.
-	if res, _ := e.getAt(t, nodesHost, "/join", nil); res.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("/join with no session: %d", res.StatusCode)
+	// Before any session nothing is known: 401 without a key.
+	e.refusedAt(t, "/join with no session", nodesHost, "/join", nil)
+	e.refusedAt(t, "/join/sh with no session", nodesHost, "/join/sh", nil)
+	// A session that claimed /join alone: /join/sh is stated as key.
+	one, err := e.dialHost(t, "nodes-control", nodesHost)
+	if err != nil {
+		t.Fatal(err)
 	}
-	res, body := e.getAt(t, nodesHost, "/join/sh", nil)
-	refusedAlike(t, "/join/sh with no session", res, body)
+	one.Serve(echo("nodes-control"))
+	mustClaim(t, one, "/join")
+	if res, _ := e.getAt(t, nodesHost, "/join/x", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("/join/x with /join claimed: %d", res.StatusCode)
+	}
+	e.refusedAt(t, "/join/sh with /join claimed", nodesHost, "/join/sh", nil)
 	var nodes atomic.Int64
 	nk := newIssuerKey(t)
 	e.nodesIssuer(t, &nodes, nk)
@@ -562,7 +570,7 @@ func TestTheLibrarysIssuerSendsItsKeysAndEndedIDs(t *testing.T) {
 	iss := &publicclaim.Issuer{PublicKeys: []ed25519.PublicKey{k.pub}, Ended: func(context.Context) ([]publicclaim.Ended, error) {
 		return []publicclaim.Ended{{ID: usedID, Until: time.Now().Add(time.Hour)}}, nil
 	}}
-	cert := e.anchors.Application(t, envName, "nodes-control")
+	cert := e.cert(t, "nodes-control", nodesHost)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {

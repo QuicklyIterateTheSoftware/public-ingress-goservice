@@ -4,7 +4,6 @@ import (
 	"crypto/x509"
 	"testing"
 
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testpki"
 )
 
@@ -14,13 +13,12 @@ func leafFor(t *testing.T, names ...string) *x509.Certificate {
 	return c.Leaf
 }
 
-// The table's hosts, and one label below the certificate's *.public.<domain>.
+// One label below the certificate's *.public.<domain>, and nothing else.
 func TestTheHostsServed(t *testing.T) {
 	leaf := leafFor(t, "*.public.example.test")
-	s := &Served{Table: &claims.Table{Version: 1, Hosts: []claims.Host{{Host: "old.public.example.org", Project: "old"}}},
-		Leaf: func() *x509.Certificate { return leaf }}
+	s := &Served{Leaf: func() *x509.Certificate { return leaf }}
 	for name, want := range map[string]string{
-		"old.public.example.org":     "old.public.example.org",
+		"nodes.public.example.org":   "",
 		"nodes.public.example.test":  "nodes.public.example.test",
 		"Nodes.Public.Example.Test.": "nodes.public.example.test",
 		"a.b.public.example.test":    "",
@@ -38,16 +36,11 @@ func TestTheHostsServed(t *testing.T) {
 	if !s.Serves("nodes.public.example.test") || s.Serves("Nodes.public.example.test") {
 		t.Error("Serves")
 	}
-	// Without a certificate only the table's; without a table only the certificate's.
-	if _, ok := (&Served{Table: s.Table, Leaf: func() *x509.Certificate { return nil }}).Host("nodes.public.example.test"); ok {
-		t.Error("served without a certificate")
-	}
-	if _, ok := (&Served{Leaf: s.Leaf}).Host("nodes.public.example.test"); !ok {
-		t.Error("not served without a table")
-	}
 	var none *Served
-	if _, ok := none.Host("old.public.example.org"); ok {
-		t.Error("a nil set serves")
+	for what, s := range map[string]*Served{"no certificate yet": {Leaf: func() *x509.Certificate { return nil }}, "no source of one": {}, "a nil set": none} {
+		if _, ok := s.Host("nodes.public.example.test"); ok {
+			t.Errorf("%s: served", what)
+		}
 	}
 }
 

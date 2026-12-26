@@ -95,21 +95,27 @@ func TestTheAccessOfAPath(t *testing.T) {
 		t.Errorf("a path the holder does not state: %s", got)
 	}
 
-	// A holder whose certificates state nothing: the table, as before.
-	table := &claims.Table{Version: 1, Hosts: []claims.Host{{Host: host, Project: "nodes", Endpoints: []claims.Endpoint{
-		{Path: "/t", Principal: app}, {Path: "/t/k", Principal: app, Access: claims.AccessKey}}}}}
-	b = &Book{Table: table}
-	b.Join(&routing.Session{Host: host, Principal: app, Serial: "t"})
-	if got := b.Access(host, "/t/k/x", app); got != claims.AccessKey {
-		t.Errorf("the table's key path: %s", got)
+	// A session whose certificate states nothing counts for nothing, alone
+	// or beside a stated one of the same application.
+	b = &Book{}
+	unstated := &routing.Session{Host: host, Principal: app, Serial: "u", NotBefore: now, NotAfter: now.Add(24 * time.Hour)}
+	b.Join(unstated)
+	if got := b.Access(host, "/t/x", app); got != claims.AccessNone {
+		t.Errorf("nothing stated: %s", got)
 	}
+	if got := b.Paths(); len(got) != 0 {
+		t.Errorf("nothing stated, but the paths %+v", got)
+	}
+	b.Join(stated(app, host, now, false, "/t"))
 	if got := b.Access(host, "/t/x", app); got != claims.AccessOpen {
-		t.Errorf("the table's open path: %s", got)
+		t.Errorf("an unstated session changed the access: %s", got)
 	}
-	// With a stated session of the same application beside it, both count.
-	b.Join(stated(app, host, now, false, "/t=key"))
-	if got := b.Access(host, "/t/x", app); got != claims.AccessKey {
-		t.Errorf("a table and a certificate that differ: %s", got)
+	if got := b.Access(host, "/u", app); got != claims.AccessNone {
+		t.Errorf("an unstated session beside a stated one gave a path: %s", got)
+	}
+	var none *Book
+	if got := none.Access(host, "/t", app); got != claims.AccessNone {
+		t.Errorf("a nil book: %s", got)
 	}
 }
 
@@ -171,27 +177,39 @@ func TestTheMemoryIsBounded(t *testing.T) {
 
 // Rule 1: what may hold a session; rule 10: the hosts that share the limits.
 func TestWhoMayHoldASessionAndTheHosts(t *testing.T) {
-	table := &claims.Table{Version: 1, Hosts: []claims.Host{{Host: "t.public.example.test", Project: "t",
-		Endpoints: []claims.Endpoint{{Path: "/t", Principal: app}}}}}
 	set := fair.NewHosts()
-	b := &Book{Table: table, Hosts: set}
+	b := &Book{Hosts: set}
 	empty := &routing.Session{Host: host, Principal: app, Stated: true}
 	foreign := stated(app, other, time.Now(), false, "/x")
 	foreign.Host = host
-	if b.MayHold(empty) || b.MayHold(foreign) || b.MayHold(&routing.Session{Host: host, Principal: app}) {
+	unstated := &routing.Session{Host: host, Principal: app}
+	if b.MayHold(empty) || b.MayHold(foreign) || b.MayHold(unstated) || b.IsIssuer(unstated) {
 		t.Error("a session that may hold nothing")
 	}
-	s := stated(app, host, time.Now(), false, "/x")
-	if !b.MayHold(s) || !b.MayHold(&routing.Session{Host: "t.public.example.test", Principal: app}) {
+	s := stated(app, host, time.Now(), true, "/x")
+	elsewhere := stated(app, other, time.Now(), false, "/y")
+	if !b.MayHold(s) || !b.MayHold(elsewhere) {
 		t.Error("a session that may hold one")
 	}
+	var none *Book
+	if !none.MayHold(s) || none.MayHold(unstated) || none.IsIssuer(s) {
+		t.Error("a nil book")
+	}
 	b.Join(empty)
+	b.Join(unstated)
+	if got := set.List(); len(got) != 0 {
+		t.Errorf("hosts of sessions that may hold nothing %v", got)
+	}
 	b.Join(s)
-	if got := set.List(); len(got) != 2 || !set.Has(host) {
+	b.Join(elsewhere)
+	if b.MayHold(unstated) || b.IsIssuer(unstated) {
+		t.Error("a stated session of the application gave the unstated one something")
+	}
+	if got := set.List(); len(got) != 2 || !set.Has(host) || !set.Has(other) {
 		t.Errorf("hosts %v", got)
 	}
 	b.Leave(s)
-	if set.Has(host) || !set.Has("t.public.example.test") {
+	if set.Has(host) || !set.Has(other) {
 		t.Errorf("hosts after the end %v", set.List())
 	}
 }
@@ -276,6 +294,18 @@ func TestAStatement(t *testing.T) {
 		"another host":   {uri("urn:qits:public:" + other + "/join?access=open"), true, 0},
 		"another domain": {uri("urn:qits:public:nodes.public.example.org/join?access=open"), true, 0},
 		"only an issuer": {uri("urn:qits:public-issuer:" + host), true, 0},
+		// The rules of a path and of its cookies (publicgrant).
+		"nested paths":              {uri("urn:qits:public:"+host+"/a?access=open", "urn:qits:public:"+host+"/a/b?access=key"), true, 2},
+		"four cookie names":         {uri("urn:qits:public:" + host + "/a?access=open&cookie=S_1-x&cookie=b&cookie=c&cookie=qits-sessions"), true, 1},
+		"a reserved path":           {uri("urn:qits:public:" + host + "/auth/callback?access=open"), true, 0},
+		"a path in upper case":      {uri("urn:qits:public:" + host + "/A?access=open"), true, 0},
+		"a path twice":              {uri("urn:qits:public:"+host+"/a?access=open", "urn:qits:public:"+host+"/a?access=key"), true, 0},
+		"an unknown access":         {uri("urn:qits:public:" + host + "/a?access=closed"), true, 0},
+		"no access":                 {uri("urn:qits:public:" + host + "/a"), true, 0},
+		"five cookies on two paths": {uri("urn:qits:public:"+host+"/a?access=open&cookie=a&cookie=b&cookie=c", "urn:qits:public:"+host+"/b?access=open&cookie=d&cookie=e"), true, 0},
+		"a cookie twice":            {uri("urn:qits:public:" + host + "/a?access=open&cookie=a&cookie=a"), true, 0},
+		"a login cookie":            {uri("urn:qits:public:" + host + "/a?access=open&cookie=QITS_SESSION"), true, 0},
+		"a __Host- cookie":          {uri("urn:qits:public:" + host + "/a?access=open&cookie=__Host-x"), true, 0},
 	} {
 		g, stated, err := Statement(c.uris, host, "example.test")
 		if stated != c.stated || len(g.Paths) != c.paths || (c.stated && c.paths == 0) != (err != nil) {

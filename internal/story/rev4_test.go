@@ -118,14 +118,14 @@ func TestBrokenOffRequestsAreCountedNotLoggedEach(t *testing.T) {
 	}
 }
 
-// A reconnect flood with no grant (each session claims a prefix the table
-// does not give) stays bounded in log volume: registrations of one
+// A reconnect flood with no grant (each session claims a prefix its
+// certificate does not state) stays bounded in log volume: registrations of one
 // application are limited per time, and short sessions with no grant are
 // summarised.
 func TestAReconnectFloodWithoutGrantsIsBounded(t *testing.T) {
 	cw := &countWriter{}
 	e := start(t, options{log: slog.New(slog.NewJSONHandler(cw, nil))})
-	cert := e.anchors.Application(t, envName, "qits-onboarding-service")
+	cert := e.cert(t, "qits-onboarding-service", publicHost)
 	l0 := cw.lines.Load()
 	began := time.Now()
 	var wg sync.WaitGroup
@@ -159,7 +159,7 @@ func TestAReconnectLoopWithGrantsIsBoundedAndRecorded(t *testing.T) {
 	cw := &countWriter{}
 	lines := &logLines{}
 	e := start(t, options{log: slog.New(slog.NewJSONHandler(io.MultiWriter(cw, lines), nil))})
-	cert := e.anchors.Application(t, envName, "qits-onboarding-service")
+	cert := e.cert(t, "qits-onboarding-service", publicHost)
 	l0 := cw.lines.Load()
 	began := time.Now()
 	var wg sync.WaitGroup
@@ -237,7 +237,7 @@ func TestLabelChurnDoesNotFloodTheLog(t *testing.T) {
 	e := start(t, options{log: slog.New(slog.NewJSONHandler(io.MultiWriter(cw, lines), nil))})
 	keep := e.dialAs(t, "qits-onboarding-service", "honest")
 	mustClaim(t, keep, "/onboarding/api/redeem")
-	cert := e.anchors.Application(t, envName, "qits-onboarding-service")
+	cert := e.cert(t, "qits-onboarding-service", publicHost)
 	began := time.Now()
 	var mark int64
 	for n := 0; time.Since(began) < 6*time.Second; n++ {

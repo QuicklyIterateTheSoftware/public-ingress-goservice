@@ -4,9 +4,9 @@ The platform's public ingress (qits-5007). It serves one host for each project,
 `https://<project>.public.<domain>:8443`, and on it only the paths that a service of that project
 may publish and has registered. What a service may publish is stated in its workload certificate
 (qits-5263): the deployer builds it from what the service declared and a person approved, and the
-CA writes it in. For a service whose certificate states nothing, the endpoint table decides, as
-before. Everything else is refused, and a path that is not `open` answers only to a request with a
-valid download key (see "Download keys").
+CA writes it in. A service whose certificate states nothing may publish nothing. Everything else is
+refused, and a path that is not `open` answers only to a request with a valid download key (see
+"Download keys").
 
 It deploys as the application `public-ingress` (image `qits/public-ingress`) of the project `public`.
 
@@ -25,8 +25,8 @@ has to be carried over to the other:
 
 The README of that commit has the measurements behind the limits. What differs here:
 
-- The endpoint table names hosts, and every rule is per host. What a service may publish comes from
-  its workload certificate first (qits-5263), the table is the fallback.
+- Every rule is per host, and what a service may publish comes from its workload certificate alone
+  (qits-5263).
 - The public port is 8443, and forwarded headers and redirects name it.
 - The protocol name of a registration is `public-ingress/1`, not `qits-public/1`.
 - The projects share the limits so that none can use up another's part.
@@ -37,24 +37,23 @@ The README of that commit has the measurements behind the limits. What differs h
 
 ## Hosts
 
-The hosts served are the table's, if there is one, and every `<project>.public.<domain>` that is
-exactly one DNS label below a DNS name `*.public.<domain>` of the ingress's own current certificate
-(it is read again when it changes). So a new project needs no table entry and no release of the
-ingress. The domain is never built in.
+The hosts served are every `<project>.public.<domain>` that is exactly one DNS label below a DNS name
+`*.public.<domain>` of the ingress's own current certificate (it is read again when it changes). So a
+new project needs no release of the ingress. The domain is never built in.
 
 | Request | Answer |
 |---|---|
 | TLS server name (SNI) not served, or none | the handshake fails: `unrecognized_name` |
 | `Host` (HTTP/2: `:authority`) is not exactly the server name, with no port or the public port | 421 |
 | a path nothing on this host states, another project's included; a host with no service at all | 401 without a valid key of the host, else 404 |
-| a path in the table, or remembered of a certificate, whose service is not registered | 503 with `Retry-After` (401 first unless the path is `open`; a remembered path is never) |
+| a path remembered of a certificate, whose service is not registered | 401 without a valid key of the host, else 503 with `Retry-After` |
 
 The server name may be in upper case. The `Host` may not, nor end with a dot; browsers send neither.
 
 All hosts share one address and one certificate, `*.public.<domain>`. So a browser may send a request
 for one host over its HTTP/2 connection to another. It gets 421 and asks again on a new connection.
 
-No table, and an empty one, are valid: the service starts and serves what the certificates state.
+The service starts with no host and no service known, and serves what the certificates state.
 
 ## What the deployer hands over
 
@@ -62,43 +61,32 @@ No table, and an empty one, are valid: the service starts and serves what the ce
 |---|---|---|
 | Its own certificate for `*.public.<domain>` | `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | deploys the ingress again |
 | The platform's trust anchors | `QITS_TRUST_ANCHORS` | deploys the ingress again |
-| The endpoint table, optional: the fallback for a service whose certificate states nothing | `QITS_PUBLIC_ENDPOINT_TABLE` | deploys the ingress again |
 
 What a service may publish comes with the service, in its workload certificate: a new path or a new
 project needs no release of the ingress. Only the ingress's own releases, its own certificate and
-new trust anchors deploy it again (and a change of the table, while there is one). The CA writes
-URI names into the certificate (`publicgrant` of qits-integrations-golib, one per path and one for
-an issuer):
+new trust anchors deploy it again. The CA writes URI names into the certificate (`publicgrant` of
+qits-integrations-golib, one per path and one for an issuer):
 
     urn:qits:public:nodes.public.example.org/join?access=open&cookie=state
     urn:qits:public:nodes.public.example.org/join/sh?access=key
     urn:qits:public-issuer:nodes.public.example.org
 
-The table, while there is one:
+The rules of a statement are the library's (`publicgrant`). One that breaks a rule grants nothing:
 
-```json
-{"version":1,"hosts":[{"host":"nodes.public.example.org","project":"nodes","endpoints":[
-  {"path":"/join","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":["state"]},
-  {"path":"/join/sh","principal":"application:nodes-control","application":"nodes-control","environment":"dev","cookies":[],"access":"key"}],
-  "issuers":["application:nodes-control"]}]}
-```
+- The host is `<project>.public.<domain>` in lower case, the same for all names of a certificate.
+- At most 32 paths, each once, of at most 200 characters. A path has segments of `a-z 0-9 . _ -`, each
+  with a letter or digit first. Reserved, with all below them: `/`, `/q`, `/.well-known`, `/auth`,
+  `/idp`, `/authorize`, `/token`, `/oauth`, `/oauth2`, `/oidc`.
+- `access` is `open` or `key`, for every path.
+- At most 4 different cookie names over all paths. Names of the platform's login cookies are refused.
+- An issuer has at least one path.
 
-A missing or empty `QITS_PUBLIC_ENDPOINT_TABLE` is no table. The start is refused when a table that is
-there breaks a rule:
+One statement does not tell what the others have. So the ingress sees that two applications want the
+same or nested paths of a host only when they claim them: the first one keeps its path (see
+"Registration"). On two hosts they may have the same path. A browser counts the cookies of a whole
+domain together, and the ingress has no limit on those of all services.
 
-- Version 1, no unknown field, no field twice.
-- A host is `<project>.public.<domain>` in lower case, the same domain for all, each host once.
-- A path has segments of `a-z 0-9 . _ -`. Reserved, with all below them: `/`, `/q`, `/.well-known`,
-  `/auth`, `/idp`, `/authorize`, `/token`, `/oauth`, `/oauth2`, `/oidc`.
-- On one host no two applications overlap. On two hosts they may have the same path.
-- An endpoint's `access` is `open` or `key`; without it, `open`. A host's `issuers` are application
-  principals; without them, none.
-- An application has at most 4 different cookie names, and all endpoints together at most 31
-  cookies. A browser counts the cookies of a whole domain together. Names of the platform's login
-  cookies are refused.
-
-At the start it logs a WARN for each host that the certificate does not cover. The first
-certificate may be a temporary one.
+The first certificate of the ingress may be a temporary one.
 
 ## Registration
 
@@ -107,17 +95,15 @@ and keeps one session.
 
 - TLS 1.3 with ALPN `public-ingress/1`. The service shows its workload certificate, which must be
   signed by a trust anchor, name one application, and be valid for at most 24 h 10 min.
-- The server name is the host of the session. What the service may claim **on that host** comes from
-  one of two sources:
-  - **its certificate**, when it has any `urn:qits:public:` or `urn:qits:public-issuer:` name: exactly
-    the paths it states, and only if its host is the session's and below the session's domain. A
-    statement that is malformed, of another host or another domain grants nothing (a WARN with
-    `reason` `bad-statement`), and the table is not asked then;
-  - **the table**, for a certificate that states neither: the paths it gives the application there.
-
-  A session may stay on a host only if one of them gives it a path there (the status principal
-  besides). A claim is all or nothing. A service with paths on two hosts opens two sessions.
-- The `registered` line has `source`: `certificate` or `table`.
+- The server name is the host of the session. The service may claim **on that host** exactly the paths
+  that its certificate states, and only if the stated host is the session's and below the session's
+  domain. A statement that is malformed, breaks a rule, or is of another host or another domain grants
+  nothing (a WARN with `reason` `bad-statement`), and so does a certificate that states nothing.
+  Another session of the same application, with another certificate, adds nothing to it.
+- A session may stay on a host only if its certificate gives it a path there (the status principal
+  besides). A claim is all or nothing. A certificate states one host, so a service with paths on two
+  hosts needs a certificate and a session for each.
+- The `registered` line has `source`, always `certificate`.
 - Two applications that claim the same path (qits-5263, section 6): the one that holds it keeps it,
   the other gets `held-by-other`. The ingress logs one ERROR (`event` `conflict`, with `host`, `path`,
   `holder`, `claimant`) for each such pair until it is over: the claimant's sessions ended, or it got
@@ -141,10 +127,10 @@ on any served host. It needs no path there and claims nothing. The answer is one
    "claimant":"application:other","since":"2026-12-25T08:30:00Z"}]}}
 ```
 
-- It has every endpoint of the table, every live route, and every path that a live certificate
-  states or that is remembered of one, sorted by host, path and principal, and nothing that a
-  client sent. `source` is `table` or `certificate`; `remembered: true` marks a path remembered of
-  its application's newest certificate (`live: false` when its service is away).
+- It has every live route, and every path that a live certificate states or that is remembered of
+  one, sorted by host, path and principal, and nothing that a client sent. `source` is always
+  `certificate`; `remembered: true` marks a path remembered of its application's newest certificate
+  (`live: false` when its service is away).
 - `conflicts` is always there, `[]` when there is none; `since` is when the conflict was first seen.
 - `liveSince` stays the same when one session takes over from another. It starts again after a gap. The
   field is missing while no session is there, and `lastRequestAt` until the first request.
@@ -182,8 +168,8 @@ protocol name, the address and the public host (with `:8443`) have to be set.
   (the longest claimed prefix that covers it): the longest path covering it that the certificates of
   **all live sessions of that application on that host** state, claimed or not, and `key` when two of
   them differ there (an old and a new task that overlap). Another application's statements never
-  count. For an application whose certificates state nothing, the table's access, as before. A path
-  no session holds: the table's access, else `key` for a remembered path, else nothing (401).
+  count. What is remembered of a certificate that has no live session counts as `key`. A path that no
+  session holds is `key` too when it is remembered, else nothing (401).
 - **Memory.** Per host and application the ingress remembers the statement of the newest certificate
   (by its NotBefore) until its NotAfter, at most 24 h; a newer certificate replaces it. A remembered
   path only turns the 401 or 404 of a path whose service is away into a 503 (401 first without a
@@ -191,18 +177,17 @@ protocol name, the address and the public host (with `:8443`) have to be set.
   are remembered; past it one with no live session goes, the one that ends first. A session's end
   takes its live statement; the remembered one stays.
 - **After a start** the ingress knows no certificate yet. For 30 s (`QITS_PUBLIC_HOLD_WINDOW`) a
-  request for a path that nothing knows is held as one for a declared path (same limits), and is
+  request for a path that nothing knows is held as one for a remembered path (same limits), and is
   checked for its key after the hold: still unknown, it gets 401. So a restart holds requests until
   the services are back.
 - **Cookies** are those that the certificate of the session that gets the request states for its
-  claimed prefix; for a session whose certificate states nothing, the table's.
+  claimed prefix.
 
 ## Download keys
 
 qits-5197, carried over from qits-public (public-138): no public path is to answer a stranger. A path
 that is not `open` on its host answers only to a request that carries a valid download key of an
-issuer **of that host**. Nothing closes until a declaration says `access: key`: every table endpoint
-without it is `open` (a certificate always states `open` or `key`).
+issuer **of that host**. A certificate states `open` or `key` for each path; there is no default.
 
 - **The key.** `qk1.<kid>.<payload>.<sig>`, unpadded base64url, 135 characters: `kid` is the first
   8 bytes of the sha256 of the issuer's Ed25519 public key; `payload` the key id (16 bytes) and the
@@ -210,17 +195,15 @@ without it is `open` (a certificate always states `open` or `key`).
   `qits-download-key/1\n<kid>.<payload>`. The format is `downloadkey` of qits-integrations-golib; an
   issuer signs with it and puts the key into its join token (`<prefix><key>~<secret>`), so a key
   alone joins nobody. The ingress checks it offline (`internal/keys`): it dials nothing to ask.
-- **Which paths.** A certificate states `access=open` or `access=key` for each path; the table gives
-  each endpoint `"access": "open" | "key"` (absent: `open`; anything else stops the start). The
-  longest path covering the request decides (see "Paths, access and memory"): `/join` may be open and
-  `/join/sh` key. A path nothing on the host covers needs a key too, so a stranger learns neither the
-  host's paths nor which service is up.
-- **Which issuers.** A service whose certificate says `urn:qits:public-issuer:<host>`; for a
-  certificate that states nothing, a principal in the host's table `"issuers": ["application:<name>"]`
-  (absent: none). At most 16 issuers are held at once over all hosts (`keys.MaxIssuers`); the lines of
-  a 17th are refused (`reason` `issuers-full`, a strike). An issuer's keys and ended ids are forgotten
-  when a newer certificate of its application on that host no longer names it an issuer (an older one
-  may then send no more), and when the latest certificate that named it ends.
+- **Which paths.** A certificate states `access=open` or `access=key` for each path. The longest
+  path covering the request decides (see "Paths, access and memory"): `/join` may be open and
+  `/join/sh` key. A path nothing on the host covers needs a key too, so a stranger learns neither
+  the host's paths nor which service is up.
+- **Which issuers.** A service whose certificate says `urn:qits:public-issuer:<host>`. At most 16
+  issuers are held at once over all hosts (`keys.MaxIssuers`); the lines of a 17th are refused
+  (`reason` `issuers-full`, a strike). An issuer's keys and ended ids are forgotten when a newer
+  certificate of its application on that host no longer names it an issuer (an older one may then
+  send no more), and when the latest certificate that named it ends.
 - **When.** After the TLS and HTTP checks (server name, 421, 405, the address rate's 429, the 400 of
   a non-canonical path) and before the route lookup: without a valid key a request gets neither a
   404 nor a 503 nor a forward, and no service is asked.
@@ -260,7 +243,7 @@ without it is `open` (a certificate always states `open` or `key`).
   ended ids alone; they go when the issuer's latest certificate ends.
 - **Per host.** What an issuer sends counts on the host of its session only. A key verifies only
   with the public keys that an issuer of the request's host sent over a session on that host. An
-  application that is an issuer on one host and has endpoints on another is no issuer there.
+  application that is an issuer on one host and has paths on another is no issuer there.
 - A line from a principal that is no issuer of the session's host, before the first granted claim,
   malformed (bad base64, wrong length, too many entries, an `until` that is no integer), or of a new
   issuer while 16 are held changes nothing and is a strike (the ten strikes of a session); an
@@ -275,9 +258,9 @@ without it is `open` (a certificate always states `open` or `key`).
 Other hosts of the domain, other projects' too, can plant cookies in a browser. So no cookie passes
 because of its name.
 
-- A service sets only the cookie names that its endpoint declares. The ingress writes the cookie as
-  `__Secure-qp<hash of the path>-<name>` with `Path=<path>`, `Secure`, `HttpOnly`, `SameSite`, no
-  `Domain`, 30 days at most, and a signature.
+- A service sets only the cookie names that its certificate states for the path. The ingress writes
+  the cookie as `__Secure-qp<hash of the path>-<name>` with `Path=<path>`, `Secure`, `HttpOnly`,
+  `SameSite`, no `Domain`, 30 days at most, and a signature.
 - The browser gets a secret, the cookie `__Host-qpb`, one per host.
 - The signature covers the host, the path, the name, the value, the browser's secret and the time.
   Only a cookie whose signature holds reaches the service. All others stay behind, the platform's
@@ -292,11 +275,11 @@ Everything a client can fill has a limit. A limit cannot be switched off.
 Some limits are for all projects together: the memory of one container is behind them. Each is
 shared in the same way (`internal/fair`). **Half is reserved, in equal parts, one for each host. No
 other host can take it, used or not. The other half goes to whoever comes first.** The hosts that
-share are those with a session of a service now, and the table's while there is a table: only a
-certificate of the CA opens a session, so a stranger who names a host in SNI adds none, and the
-state kept for hosts that share nothing is shared by all of them. When a host comes or goes, the
-parts change from the next request on; a healthy request is never ended for it. An application that
-may not hold a session on the host takes nothing of the host's part.
+share are those with a session of a service now: only a certificate of the CA opens a session, so a
+stranger who names a host in SNI adds none, and the state kept for hosts that share nothing is
+shared by all of them. When a host comes or goes, the parts change from the next request on; a
+healthy request is never ended for it. An application that may not hold a session on the host takes
+nothing of the host's part.
 
 | Limit | All | Reserved for a host, with 4 hosts | When a host has no place |
 |---|---|---|---|
@@ -311,8 +294,7 @@ may not hold a session on the host takes nothing of the host's part.
 - A host above its part may lose a request only if that one is stalled on its client, and only to a
   host that has fewer. A healthy request is never ended.
 - With 32 hosts or more a host has one reserved request, and less is left for all. With more than 64
-  it has none. The service logs
-  a WARN then. Raise the limits and the memory before that.
+  it has none. Raise the limits and the memory before that.
 - These have a limit for each application or address too: 32 requests and 16 sessions for an
   application, 16 requests for a session, 32 connections for a client address. One address holds at
   most a quarter of an application or a session. A few addresses can therefore fill one application,
@@ -336,10 +318,10 @@ may not hold a session on the host takes nothing of the host's part.
   waiting registrations (512) are shared by client address, not by project. A workload on the same
   node as a service can delay that service's registration.
 
-**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~297 MiB, with 16 issuers
-of download keys (1 MiB each), a certificate's statement (8 KiB) for each session and each of the 128
-remembered applications, 256 conflicts, and a status answer of 4 MiB. Neither the number of hosts nor
-the table changes it. The deployment has `memory: 352m`. The service sets the Go heap's soft limit to
+**Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~297 MiB, with 16
+issuers of download keys (1 MiB each), a certificate's statement (8 KiB) for each session and each
+of the 128 remembered applications, 256 conflicts, and a status answer of 4 MiB. The number of hosts
+does not change it. The deployment has `memory: 352m`. The service sets the Go heap's soft limit to
 85 % of that (299 MiB) and refuses to start when the worst case does not fit.
 
 ## No connection out
@@ -379,13 +361,13 @@ a 401 are only counted.
 
 A host port has one owner, so a release stops the old task first. The ingress is dark for the drain
 (up to 10 s) and about 2 to 5 s more (at worst another 5 s, when both checks of the lock take their
-full 2.5 s), for every project at once. For its first 30 s a new task holds a request for a declared
-path, or for one it does not know yet, up to 10 s while the services dial again.
+full 2.5 s), for every project at once. For its first 30 s a new task holds a request for a path
+whose service is not there, known or not, up to 10 s while the services dial again.
 
 ## Settings
 
-The deployer sets the certificate and the anchors, and the table if there is one. Everything else has
-a default. Some names start with `QITS_PUBLIC_`, as in qits-public.
+The deployer sets the certificate and the anchors. Everything else has a default. Some names start
+with `QITS_PUBLIC_`, as in qits-public.
 
 | Variable | Default | What |
 |---|---|---|

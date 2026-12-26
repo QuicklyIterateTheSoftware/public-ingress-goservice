@@ -9,11 +9,10 @@
 // part free. With one host the pool behaves as one plain limit.
 //
 // The hosts that share a limit change while the ingress runs (Hosts): those
-// with a session of a service now, and those of the endpoint table while
-// there is one. Only a certificate of the platform's CA opens a session, so
-// only the CA can add a host; a stranger who names a host in SNI adds none.
-// A pool built with Shared follows the set: each call sees the reserved
-// parts of the hosts in it at that moment.
+// with a session of a service now. Only a certificate of the platform's CA
+// opens a session, so only the CA can add a host; a stranger who names a host
+// in SNI adds none. A pool built with Shared follows the set: each call sees
+// the reserved parts of the hosts in it at that moment.
 package fair
 
 import (
@@ -24,7 +23,7 @@ import (
 // Guarantee is how many of total places each of hosts has for itself: an
 // equal part of half of them, and at least one while there are as many
 // places as hosts. With more hosts than places it is 0: no promise can be
-// kept then, and the start says so (main).
+// kept then.
 func Guarantee(total, hosts int) int {
 	switch {
 	case hosts <= 0 || hosts > total:

@@ -12,11 +12,11 @@ import (
 )
 
 // Download keys (public-138, as qits-public's qits-5197). A path that is not
-// open on its host (a path its holder's certificate or the table states with
-// access key, a remembered path, or a path nothing covers) answers only to a
-// request with a valid key of an issuer of that host, before anything is
-// answered from the route: so a stranger learns neither the host's paths nor
-// which service is up. Package keys checks a key.
+// open on its host (a path its holder's certificate states with access key, a
+// remembered path, or a path nothing covers) answers only to a request with a
+// valid key of an issuer of that host, before anything is answered from the
+// route: so a stranger learns neither the host's paths nor which service is
+// up. Package keys checks a key.
 
 // KeyHeader carries a download key; basic auth's password and the query
 // parameter k are read after it.
@@ -154,7 +154,7 @@ func newRefusedBucket(now time.Time) *bucket {
 
 // allow takes one refusal of source on host and tells whether it had room.
 // No source (shared addresses): always. hosts are those that share the
-// buckets: with a session now, and the table's.
+// buckets: with a session now.
 func (a *refusedRates) allow(source, host string, hosts *fair.Hosts, now time.Time) bool {
 	if source == "" {
 		return true
@@ -175,8 +175,8 @@ func (a *refusedRates) allow(source, host string, hosts *fair.Hosts, now time.Ti
 }
 
 // bucket is the bucket of k, a new one if there is room, else k's host's
-// overflow bucket; hosts that share no limit (no session, not in the table:
-// any name a stranger puts in SNI) share one. The caller holds mu.
+// overflow bucket; hosts that share no limit (no session: any name a
+// stranger puts in SNI) share one. The caller holds mu.
 func (a *refusedRates) bucket(k addrKey, shares bool, now time.Time) *bucket {
 	if b, ok := a.buckets[k]; ok {
 		return b
@@ -241,7 +241,7 @@ func (h *Handler) refuseKey(w http.ResponseWriter, sources []string, host string
 	if len(sources) > 0 {
 		source = sources[0]
 	}
-	if !h.refusedKeys.allow(source, host, h.hostSet(), now) {
+	if !h.refusedKeys.allow(source, host, h.Hosts, now) {
 		h.Stats.KeyLimited()
 		w.Header().Set("Retry-After", "6")
 		http.Error(w, "429 too many requests", http.StatusTooManyRequests)

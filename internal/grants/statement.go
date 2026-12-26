@@ -10,8 +10,7 @@ import (
 // Statement reads what a workload certificate states for a session on host
 // (package publicgrant): stated tells that it states anything at all, and err
 // why that grants nothing (malformed, of another host, of another domain
-// than host's). Only a nil err with stated grants anything; a stated
-// certificate never falls back to the table.
+// than host's). Only a nil err with stated grants anything.
 func Statement(uris []*url.URL, host, domain string) (g publicgrant.Grant, stated bool, err error) {
 	g, stated, err = publicgrant.FromURIs(uris)
 	if !stated || err != nil {

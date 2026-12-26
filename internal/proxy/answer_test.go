@@ -21,9 +21,10 @@ import (
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/grants"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
+	"qits.wohlben.eu/qits-integrations-golib/publicgrant"
 )
 
 // testHost is the host of answerProxy, served on port 8443.
@@ -61,10 +62,12 @@ func answerProxy(t *testing.T, service http.HandlerFunc) *httptest.Server {
 	return answerProxyDeclaring(t, []string{"sid", "t", "a", "b"}, service)
 }
 
-// tableB gives /b on testHost to application:b, with cookies.
-func tableB(cookies []string) *claims.Table {
-	return &claims.Table{Version: 1, Hosts: []claims.Host{{Host: testHost, Project: "qits",
-		Endpoints: []claims.Endpoint{{Principal: "application:b", Path: "/b", Cookies: cookies}}}}}
+// sessionB is a session of application:b on testHost whose certificate states
+// /b open, with cookies.
+func sessionB(cookies []string, open func() (net.Conn, error)) *routing.Session {
+	return &routing.Session{ID: "b#1", Host: testHost, Principal: "application:b", Serial: "1", Open: open,
+		Stated: true, NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour),
+		Grant: publicgrant.Grant{Host: testHost, Paths: []publicgrant.Path{{Path: "/b", Access: publicgrant.AccessOpen, Cookies: cookies}}}}
 }
 
 // onHost stands for server.OnlyHosts having found the requests on host.
@@ -75,23 +78,21 @@ func onHost(host string, next http.Handler) http.Handler {
 }
 
 // answerProxyDeclaring is answerProxy with other declared cookies. The
-// table is built here, not parsed, so it may declare more than
-// claims.Parse allows.
+// statement is built here, not read from a certificate, so it may declare
+// more than publicgrant allows.
 func answerProxyDeclaring(t *testing.T, cookies []string, service http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	reg := routing.NewRegistry()
-	table := tableB(cookies)
-	reg.SetTable(1, table.Granted)
-	sess := &routing.Session{ID: "b#1", Host: testHost, Principal: "application:b", Serial: "1",
-		Open: func() (net.Conn, error) {
-			a, z := net.Pipe()
-			go (&http.Server{Handler: service}).Serve(&oneConn{c: z, done: make(chan struct{})})
-			return a, nil
-		}}
+	reg, book := routing.NewRegistry(), &grants.Book{}
+	sess := sessionB(cookies, func() (net.Conn, error) {
+		a, z := net.Pipe()
+		go (&http.Server{Handler: service}).Serve(&oneConn{c: z, done: make(chan struct{})})
+		return a, nil
+	})
+	book.Join(sess)
 	if _, _, ok := reg.Claim(sess, []string{"/b"}); !ok {
 		t.Fatal("claim")
 	}
-	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicPort: "8443",
+	h := &Handler{Registry: reg, Grants: book, PublicPort: "8443",
 		CookieKeys: func() [][]byte { return [][]byte{testKey} },
 		Started:    time.Now().Add(-time.Hour)}
 	srv := httptest.NewServer(onHost(testHost, h))
@@ -196,7 +197,7 @@ func TestCookiesPerAnswerAreCapped(t *testing.T) {
 }
 
 // Eighth review, finding 1: only the names the claim declares are set, so
-// a service cannot fill the browser's cookie jar (claims.MaxCookies).
+// a service cannot fill the browser's cookie jar (publicgrant.MaxCookies).
 func TestOnlyDeclaredCookiesAreSet(t *testing.T) {
 	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		for i := range 40 {
@@ -538,9 +539,8 @@ func TestAnAnswerKeepsTheBrowsersSecret(t *testing.T) {
 	if secret != testBrowser {
 		t.Errorf("the browser secret became %q", secret)
 	}
-	table := tableB([]string{"sid"})
-	h := &Handler{CookieKeys: func() [][]byte { return [][]byte{testKey} }, Table: func() *claims.Table { return table }}
-	if got := h.requestCookies([]string{"__Host-qpb=" + testBrowser + "; " + claim}, nil, testHost, "/b", time.Now()); got != "sid=1" {
+	h := &Handler{CookieKeys: func() [][]byte { return [][]byte{testKey} }}
+	if got := h.requestCookies([]string{"__Host-qpb=" + testBrowser + "; " + claim}, sessionB([]string{"sid"}, nil), testHost, "/b", time.Now()); got != "sid=1" {
 		t.Errorf("the cookie set does not verify: %q", got)
 	}
 }
@@ -722,7 +722,7 @@ func TestACookieOfAnotherHostIsNone(t *testing.T) {
 }
 
 // A path that declares no cookies gets no browser secret either: the jar
-// holds one per host that sets cookies, no more (claims.MaxCookies).
+// holds one per host that sets cookies, no more.
 func TestAPathWithoutCookiesSetsNone(t *testing.T) {
 	srv := answerProxyDeclaring(t, nil, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Set-Cookie", "sid=1")
@@ -737,12 +737,13 @@ func TestAPathWithoutCookiesSetsNone(t *testing.T) {
 // answers 421 and asks no service.
 func TestWithoutACheckedHostNothingIsForwarded(t *testing.T) {
 	reached := false
-	table := tableB(nil)
-	reg := routing.NewRegistry()
-	reg.SetTable(1, table.Granted)
-	reg.Claim(&routing.Session{ID: "b#1", Host: testHost, Principal: "application:b",
-		Open: func() (net.Conn, error) { reached = true; return nil, net.ErrClosed }}, []string{"/b"})
-	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicPort: "8443"}
+	reg, book := routing.NewRegistry(), &grants.Book{}
+	sess := sessionB(nil, func() (net.Conn, error) { reached = true; return nil, net.ErrClosed })
+	book.Join(sess)
+	if _, _, ok := reg.Claim(sess, []string{"/b"}); !ok {
+		t.Fatal("claim")
+	}
+	h := &Handler{Registry: reg, Grants: book, PublicPort: "8443"}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "https://"+testHost+":8443/b", nil))
 	if w.Code != http.StatusMisdirectedRequest || reached {

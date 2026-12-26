@@ -17,7 +17,7 @@ import (
 func onboardingCert(e *env, t *testing.T, notBefore time.Time, validity time.Duration) testclient.Options {
 	cert := e.anchors.Issue(t, testpki.Spec{
 		DNS:       []string{"dev-qits-onboarding-service"},
-		URIs:      []string{"urn:qits:principal:application:qits-onboarding-service"},
+		URIs:      append([]string{"urn:qits:principal:application:qits-onboarding-service"}, e.states(t, "qits-onboarding-service", publicHost)...),
 		EKU:       []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		Validity:  validity,
 		NotBefore: notBefore,

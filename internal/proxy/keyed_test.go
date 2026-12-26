@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
+	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
 const (
@@ -175,8 +177,8 @@ func TestEveryPlaceOfAKeyIsStripped(t *testing.T) {
 	}
 }
 
-// Without a table every path needs a key, and no store makes none valid.
-func TestWithoutATableOrStoreEveryPathRefuses(t *testing.T) {
+// Without any statement every path needs a key, and no store makes none valid.
+func TestWithoutGrantsOrStoreEveryPathRefuses(t *testing.T) {
 	h := &Handler{}
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "https://"+hostA+"/a", nil)
@@ -187,5 +189,23 @@ func TestWithoutATableOrStoreEveryPathRefuses(t *testing.T) {
 	if w.Body.String() != "401 a valid key is required\n" || w.Header().Get("WWW-Authenticate") != `Basic realm="qits"` ||
 		w.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
 		t.Fatalf("%q %q", w.Body.String(), w.Header())
+	}
+}
+
+// Without Grants, Hosts and Keys a request gets the refusal, for a path a
+// session holds too.
+func TestAHandlerWithoutGrantsAndHostsRefuses(t *testing.T) {
+	reg := routing.NewRegistry()
+	reached := false
+	if _, _, ok := reg.Claim(sessionB(nil, func() (net.Conn, error) { reached = true; return nil, net.ErrClosed }), []string{"/b"}); !ok {
+		t.Fatal("claim")
+	}
+	h := onHost(testHost, &Handler{Registry: reg, Started: time.Now(), HoldWindow: time.Minute, HoldMax: time.Millisecond})
+	for _, p := range []string{"/b/x", "/nothing"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://"+testHost+p, nil))
+		if w.Code != http.StatusUnauthorized || reached {
+			t.Errorf("%s: %d, service reached: %v", p, w.Code, reached)
+		}
 	}
 }

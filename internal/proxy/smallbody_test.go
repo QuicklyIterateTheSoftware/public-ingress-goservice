@@ -4,13 +4,12 @@ import (
 	"fmt"
 	"testing"
 
-	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
+	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 )
 
 // One address has 8 bodies on a host, and all the addresses of one project leave the other its part.
 func TestBodiesReadAtOnce(t *testing.T) {
-	table := &claims.Table{Hosts: []claims.Host{{Host: "a.test"}, {Host: "b.test"}}}
-	h := &Handler{Table: func() *claims.Table { return table }}
+	h := &Handler{Hosts: fair.NewHosts("a.test", "b.test")}
 	count := func(host string, addresses int) (n int) {
 		for a := range addresses {
 			from := []string{fmt.Sprint(host, a)}
