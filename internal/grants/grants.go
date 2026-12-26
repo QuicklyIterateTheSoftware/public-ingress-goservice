@@ -73,8 +73,8 @@ type Book struct {
 type appKey struct{ host, principal string }
 
 // memo is what is remembered of an application's newest certificate on a
-// host: its paths (as key: memory never opens a path) and whether it named
-// the application an issuer.
+// host: its paths (memory never opens a path: it adds nothing to Access) and
+// whether it named the application an issuer.
 type memo struct {
 	serial           string
 	notBefore, until time.Time
@@ -279,9 +279,12 @@ func (b *Book) Remembered(host, p string) bool {
 // application holder holds (routing.Registry.Holder): the access of the
 // longest path covering p that the certificates of its live sessions on host
 // state, claimed or not, and claims.AccessKey when two of them differ there.
-// What is remembered of a certificate of holder with no live session counts
-// as key: memory never opens a path. Another application's statements never
-// count. A path that no statement covers is claims.AccessNone.
+// Memory does not change the access of a path whose holder has a live
+// session (and a holder always has one: it joins before its route is
+// registered and leaves after it is removed); it only serves Remembered
+// (503 or 401 when no session holds the route), Paths and the issuer rule.
+// So it never opens a path. Another application's statements never count. A
+// path that no live statement covers is claims.AccessNone.
 func (b *Book) Access(host, p, holder string) string {
 	if b == nil {
 		return claims.AccessNone
@@ -301,16 +304,9 @@ func (b *Book) Access(host, p, holder string) string {
 			access = claims.AccessKey
 		}
 	}
-	serials := map[string]bool{}
 	for s := range b.live[k] {
-		serials[s.Serial] = true
 		for _, path := range s.Grant.Paths {
 			consider(path.Path, path.Access)
-		}
-	}
-	if m := b.memory[k]; m != nil && b.now().Before(m.until) && !serials[m.serial] {
-		for _, path := range m.paths {
-			consider(path, claims.AccessKey)
 		}
 	}
 	return access

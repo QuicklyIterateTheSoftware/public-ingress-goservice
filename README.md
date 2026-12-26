@@ -168,12 +168,12 @@ protocol name, the address and the public host (with `:8443`) have to be set.
   (the longest claimed prefix that covers it): the longest path covering it that the certificates of
   **all live sessions of that application on that host** state, claimed or not, and `key` when two of
   them differ there (an old and a new task that overlap). Another application's statements never
-  count. What is remembered of a certificate that has no live session counts as `key`. A path that no
+  count. Memory does not change the access of a path whose application has a live session. A path that no
   session holds is `key` too when it is remembered, else nothing (401).
 - **Memory.** Per host and application the ingress remembers the statement of the newest certificate
   (by its NotBefore) until its NotAfter, at most 24 h; a newer certificate replaces it. A remembered
   path only turns the 401 or 404 of a path whose service is away into a 503 (401 first without a
-  key). It never lets a request through and never opens a path: it counts as `key`. At most 128
+  key). It never lets a request through and never opens a path or changes an access. At most 128
   are remembered; past it one with no live session goes, the one that ends first. A session's end
   takes its live statement; the remembered one stays.
 - **After a start** the ingress knows no certificate yet. For 30 s (`QITS_PUBLIC_HOLD_WINDOW`) a

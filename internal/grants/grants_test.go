@@ -41,7 +41,7 @@ func stated(principal, on string, notBefore time.Time, issuer bool, paths ...str
 
 // Rule 5 and 6 of qits-5263: the access is that of the holder's own
 // statements, the longest path decides, two that differ there are key, and
-// memory counts as key.
+// memory adds nothing.
 func TestTheAccessOfAPath(t *testing.T) {
 	now := time.Now()
 	b := &Book{}
@@ -61,14 +61,14 @@ func TestTheAccessOfAPath(t *testing.T) {
 		}
 	}
 
-	// A live /a open and a remembered /a/b (open in its certificate): what
-	// memory holds is key, so /a/b/c needs a key and /a/x does not.
+	// A live /a open and a remembered /a/b (open in its certificate): memory
+	// adds nothing, so /a/b/c is open like /a/x.
 	b = &Book{}
 	gone := stated(app, host, now, false, "/a/b")
 	b.Join(gone)
 	b.Leave(gone)
 	b.Join(stated(app, host, now.Add(-time.Hour), false, "/a"))
-	if got := b.Access(host, "/a/b/c", app); got != claims.AccessKey {
+	if got := b.Access(host, "/a/b/c", app); got != claims.AccessOpen {
 		t.Errorf("a remembered open path: %s", got)
 	}
 	if got := b.Access(host, "/a/x", app); got != claims.AccessOpen {
@@ -310,6 +310,31 @@ func TestAStatement(t *testing.T) {
 		g, stated, err := Statement(c.uris, host, "example.test")
 		if stated != c.stated || len(g.Paths) != c.paths || (c.stated && c.paths == 0) != (err != nil) {
 			t.Errorf("%s: %+v %v %v", name, g, stated, err)
+		}
+	}
+}
+
+// When one of two overlapping sessions of an application ends, the live one
+// decides: its memory is no statement of access.
+func TestMemoryAddsNothingAfterAnOverlap(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		name       string
+		gone, stay time.Time
+	}{
+		{"the newer ends", now, now.Add(-time.Hour)},
+		{"equal certificates, the first joined ends", now, now},
+	} {
+		b := &Book{}
+		gone := stated(app, host, c.gone, false, "/join")
+		b.Join(gone)
+		b.Join(stated(app, host, c.stay, false, "/join"))
+		b.Leave(gone)
+		if got := b.Access(host, "/join/x", app); got != claims.AccessOpen {
+			t.Errorf("%s: %s, want open", c.name, got)
+		}
+		if !b.Remembered(host, "/join/x") {
+			t.Errorf("%s: /join/x is no longer remembered", c.name)
 		}
 	}
 }

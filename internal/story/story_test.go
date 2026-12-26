@@ -68,9 +68,10 @@ type env struct {
 	keys *keys.Store
 	// book is what the certificates state (qits-5263).
 	book *grants.Book
-	// sites are what the certificates state (cert), issued how many it made.
-	sites  []site
-	issued atomic.Int64
+	// sites are what the certificates state (cert).
+	sites []site
+	// issued is when every certificate of the env is issued.
+	issued time.Time
 }
 
 // endpoint is one path that the CA states in the certificate of the
@@ -127,16 +128,10 @@ func (e *env) states(t *testing.T, name, host string) []string {
 	return out
 }
 
-// cert is the certificate of the application name for a session on host. Each
-// is issued a second after the one before, as that of a task that replaces
-// another. Certificates of one second would not do: when a session ends whose
-// certificate is no older than a live one's, it is the remembered one, and its
-// open paths ask for a key although the live one states them open
-// (grants.Book.Access).
+// cert is the certificate of the application name for a session on host.
 func (e *env) cert(t *testing.T, name, host string) tls.Certificate {
 	t.Helper()
-	issued := time.Now().Add(-10*time.Minute + time.Duration(e.issued.Add(1))*time.Second)
-	return e.anchors.Stated(t, envName, name, issued, 0, e.states(t, name, host)...)
+	return e.anchors.Stated(t, envName, name, e.issued, 0, e.states(t, name, host)...)
 }
 
 // gone has the application name claim prefixes on host and end its session:
@@ -243,6 +238,7 @@ func start(t *testing.T, o options) *env {
 	srv := server.Public("", server.OnlyHosts(served.Host, port, nil, handler), certs)
 	go front.Serve(ln, srv)
 	e := &env{
+		issued:   time.Now().Add(-10 * time.Minute),
 		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler, keys: issued, book: book,
 		sites:     append([]site{{Host: publicHost, Endpoints: o.claims, Issuers: o.issuers}}, o.more...),
 		publicURL: "https://" + publicHost + ":" + port,
