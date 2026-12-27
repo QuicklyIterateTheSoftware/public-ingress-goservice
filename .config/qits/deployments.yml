@@ -32,12 +32,13 @@ exposure: isolated
 # own network namespace. The deployer must not run it as root (--user).
 cap_add: NET_ADMIN
 
-# THE PUBLIC PORT, 8443, the only one: public requests and, with ALPN public-ingress/1, the
-# registration of the services. The deployer takes it for an endpoint without an endpoints.yml, and
-# a person has to approve 8443/tcp before the first deployment goes on. HOST MODE: the task sees
+# THE PUBLIC PORTS, 443 and 8443, the only ones: public requests and, with ALPN public-ingress/1, the
+# registration of the services. 443 has a container port of its own, because docker binds one host port
+# for each container port in host mode (qits-5347). 8443 stays: join lines and installed agents name it.
+# The deployer takes both for endpoints without an endpoints.yml. HOST MODE: the task sees
 # every client's own address, so the per-address caps act. Swarm's ingress mode would show every
 # client as the routing mesh's address (qits-2797).
-publishes: 8443:8443
+publishes: 443:8444, 8443:8443
 publish_mode: host
 
 # STOP-FIRST: a host port has one binder, so a new task cannot start beside the old one. The release

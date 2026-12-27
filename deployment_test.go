@@ -35,7 +35,7 @@ func declaration(t *testing.T) map[string]string {
 // Criterion 1 of qits-3523, as far as this repository states it: public-ingress
 // is attached to no network a private service is on. It is isolated, has no
 // route (no edge reaches it), no idp client or database, and publishes only
-// the public port.
+// the two public ports.
 func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 	d := declaration(t)
 	want := map[string]string{
@@ -45,7 +45,7 @@ func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 		"public_ingress": "true",
 		"health_path":    "/q/health/ready",
 		"exposure":       "isolated",
-		"publishes":      "8443:8443",
+		"publishes":      "443:8444, 8443:8443",
 		// Host mode: every client shows its own address (qits-3523).
 		"publish_mode": "host",
 		// A host port has one binder: the old task stops first.

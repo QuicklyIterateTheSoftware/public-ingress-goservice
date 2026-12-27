@@ -16,8 +16,8 @@ No test skips: a test runs or fails.
   pact to add.
 - **It shares no network with a private service.** `exposure: isolated`; services reach it at their
   project's public host. Never add `routes:`, `resources:` or a listener for the services alone.
-- **Only the public port is published**, 8443. Never publish 8080. 8444 is the listener of the public
-  port 443; publishing it is a release of its own (qits-5347). Both listeners share one `Front` and one
+- **Only the public ports are published**, 8443 and 443. Never publish 8080. 8444 is the listener of the public
+  port 443 (qits-5347). Both listeners share one `Front` and one
   handler: a limit of one listener alone would double what a client may use.
 - **No auth bypass**, not even in tests: tests use a test CA and real certificates (`testpki`
   `CA.Stated` for a certificate that states paths). Missing anchors stop the start.

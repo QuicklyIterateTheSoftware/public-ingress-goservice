@@ -368,7 +368,7 @@ connection logs ERROR (`egress-open`) and readiness is DOWN.
 | Port | What | Reachable from |
 |---|---|---|
 | 8443 | TLS, HTTP/2 and HTTP/1.1, and the registration, as the public port 8443 | the internet, on the node's port 8443 |
-| 8444 | the same, as the public port 443 | nothing yet: `publishes` is `8443:8443` |
+| 8444 | the same, as the public port 443 | the internet, on the node's port `443` (host mode) |
 | 8080 | `/q/health/live`, `/q/health/ready` | the container itself |
 
 443 needs a listener of its own because swarm binds only one host port to a container port in host
