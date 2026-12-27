@@ -50,9 +50,10 @@ WORKDIR /work
 # Owned by root and not writable by the service's user 1001 or group 0.
 COPY --from=build --chown=0:0 --chmod=0755 /out/public-ingress /work/public-ingress
 
-# 8443: public TLS and the registration of claiming services (the only published port).
+# 8443: public TLS and the registration of claiming services, as the public port 8443 (the only one
+# published). 8444: the same as the public port 443; nothing is published on it yet (qits-5347).
 # 8080: health, for the container's own health check.
-EXPOSE 8080 8443
+EXPOSE 8080 8443 8444
 # NET_ADMIN ONLY FOR THE FIRST MOMENT, AND ONLY FOR THIS BINARY (qits-3523): the image runs as
 # 1001:0, and the binary's file capability gives it NET_ADMIN at start (the deployment grants it
 # with `cap_add: NET_ADMIN`; without it the binary does not start). It installs nftables rules in

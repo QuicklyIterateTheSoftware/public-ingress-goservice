@@ -47,11 +47,9 @@ type Handler struct {
 	// Hosts are the hosts that share the limits (package fair): those with
 	// a session now. Nil: no host has a part.
 	Hosts *fair.Hosts
-	// PublicPort is the port the public sees, "8443". It is part of the
-	// forwarded Host, X-Forwarded-Host and Forwarded, and of what counts as
-	// a host's own origin in a Location. Empty or "443" is https's default,
-	// which no name carries.
-	PublicPort string
+	// PublicPorts are the public ports of all listeners, "8443" and "443": a
+	// Location may lead to any of them on the request's own host.
+	PublicPorts []string
 	// CookieKeys are the keys of the claim cookies' MAC (cookies.go): the
 	// first signs, every one verifies. main derives them from the public
 	// certificate's key (KeysFromCertificate); nil makes one random key
@@ -142,13 +140,19 @@ func (h *Handler) failed(sess *routing.Session, prefix string, err error) {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	server.SecurityHeaders(w.Header())
-	host := server.HostOf(r)
+	asked := server.AskedOf(r)
+	host := asked.Host
 	if host == "" {
 		// Only a request that server.OnlyHosts let pass has a host.
 		h.Stats.Misdirected()
 		w.Header().Set("Connection", "close")
 		http.Error(w, "421 misdirected request", http.StatusMisdirectedRequest)
 		return
+	}
+	// matched is the route of a request on an alias, for the summary's count.
+	matched := ""
+	if asked.Alias() {
+		defer func() { h.Stats.Alias(matched) }()
 	}
 	// A request that is not forwarded has its body never read: the
 	// connection closes after the answer instead of draining it, so a slow
@@ -200,6 +204,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.unhold(host, sources)
 		access, known = h.access(host, p, sess)
 	}
+	if ok {
+		matched = host + prefix
+	}
 	keyed, answered := h.checkKey(w, r, host, access, sources, time.Now())
 	if answered {
 		return
@@ -210,6 +217,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.holding() && h.hold(host, sources) {
 			prefix, sess, ok = h.wait(r.Context(), host, p)
 			h.unhold(host, sources)
+			if ok {
+				matched = host + prefix
+			}
 			// Whoever came holds the route now: its access decides.
 			if ok && !keyed {
 				if access, _ = h.access(host, p, sess); access != claims.AccessOpen {
@@ -349,7 +359,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer body.end()
 		r.Body = body
 	}
-	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow(), http1: r.ProtoMajor == 1}, r, host, prefix, sess, stream, &pl.prog, keyed)
+	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow(), http1: r.ProtoMajor == 1}, r, asked, prefix, sess, stream, &pl.prog, keyed)
 }
 
 // open opens a stream on sess. When the session's streams are all in use it
@@ -421,23 +431,6 @@ func (h *Handler) unhold(host string, sources []string) {
 	h.heldFrom.add(units(sources), host, -1)
 }
 
-// authority is host as a client names it in a URL: with the public port,
-// unless that is https's own.
-func (h *Handler) authority(host string) string {
-	if h.PublicPort == "" || h.PublicPort == "443" {
-		return host
-	}
-	return host + ":" + h.PublicPort
-}
-
-// port is the public port, never empty.
-func (h *Handler) port() string {
-	if h.PublicPort == "" {
-		return "443"
-	}
-	return h.PublicPort
-}
-
 // wait holds a request until a session claims its path, at most HoldMax.
 func (h *Handler) wait(ctx context.Context, host, p string) (string, *routing.Session, bool) {
 	deadline := time.NewTimer(h.HoldMax)
@@ -506,7 +499,8 @@ func plainQuery(q string) bool {
 // MaxResponseHeaderBytes caps the response headers of a service.
 const MaxResponseHeaderBytes = 64 << 10
 
-func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix string, sess *routing.Session, stream net.Conn, prog *progress, keyed bool) {
+func (h *Handler) forward(w http.ResponseWriter, r *http.Request, asked server.Asked, prefix string, sess *routing.Session, stream net.Conn, prog *progress, keyed bool) {
+	host := asked.Host
 	var once sync.Once
 	transport := &http.Transport{
 		// One stream, one request (contract C3).
@@ -529,10 +523,11 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix s
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "claim.invalid"
-			// The host's own name and the public port, never the client's
-			// Host: a service must not build links or decisions on a name
-			// the client chose, and its links must name the port.
-			pr.Out.Host = h.authority(host)
+			// The name and port the client used, as server.OnlyHosts knows
+			// them and never the client's own text. An installed client
+			// refuses a link with another host than the one it asked, so an
+			// alias stays the alias (qits-5347).
+			pr.Out.Host = asked.Authority()
 			strip(pr.Out.Header)
 			// No key reaches a service (keyed.go).
 			stripKeys(pr.Out)
@@ -549,10 +544,10 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix s
 			// No request trailers: they would carry headers past strip.
 			pr.Out.Trailer = nil
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
-			pr.Out.Header.Set("X-Forwarded-Host", h.authority(host))
-			pr.Out.Header.Set("X-Forwarded-Port", h.port())
+			pr.Out.Header.Set("X-Forwarded-Host", asked.Authority())
+			pr.Out.Header.Set("X-Forwarded-Port", asked.Port)
 			pr.Out.Header.Set(PrefixHeader, prefix)
-			pr.Out.Header.Set("Forwarded", `for="_hidden";host="`+h.authority(host)+`";proto=https`)
+			pr.Out.Header.Set("Forwarded", `for="_hidden";host="`+asked.Authority()+`";proto=https`)
 		},
 		Transport:     transport,
 		FlushInterval: -1,
@@ -589,7 +584,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, host, prefix s
 	}
 	browser, renew := h.browserSecret(r.Header.Values("Cookie"), host)
 	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess, keyed: keyed,
-		a: answer{host: host, port: h.port(), prefix: prefix, reqURL: r.URL, browser: browser, renew: renew}}, r)
+		a: answer{host: host, asked: asked, publicPorts: h.PublicPorts, prefix: prefix, reqURL: r.URL, browser: browser, renew: renew}}, r)
 }
 
 // errUpgrade ends an answer that switches protocols although the request

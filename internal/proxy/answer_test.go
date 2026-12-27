@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -73,7 +74,7 @@ func sessionB(cookies []string, open func() (net.Conn, error)) *routing.Session 
 // onHost stands for server.OnlyHosts having found the requests on host.
 func onHost(host string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r.WithContext(server.WithHost(r.Context(), host)))
+		next.ServeHTTP(w, r.WithContext(server.WithAsked(r.Context(), server.Asked{Host: host, Name: host, Port: "8443"})))
 	})
 }
 
@@ -92,7 +93,7 @@ func answerProxyDeclaring(t *testing.T, cookies []string, service http.HandlerFu
 	if _, _, ok := reg.Claim(sess, []string{"/b"}); !ok {
 		t.Fatal("claim")
 	}
-	h := &Handler{Registry: reg, Grants: book, PublicPort: "8443",
+	h := &Handler{Registry: reg, Grants: book, PublicPorts: []string{"8443", "443"},
 		CookieKeys: func() [][]byte { return [][]byte{testKey} },
 		Started:    time.Now().Add(-time.Hour)}
 	srv := httptest.NewServer(onHost(testHost, h))
@@ -332,9 +333,14 @@ func TestOnlyAllowlistedHeadersPass(t *testing.T) {
 		{"Location", "/b/..;/c", ""},
 		{"Location", "https://qits.public.example:8443/b/z", "/b/z"},
 		{"Location", "https://qits.public.example:8443/c", ""},
-		// Without a port, or with another, the host is not this origin.
-		{"Location", "https://qits.public.example/b/z", ""},
-		{"Location", "https://qits.public.example:443/b/z", ""},
+		// Without a port the host is another origin with the same routes.
+		{"Location", "https://qits.public.example/b/z", "https://qits.public.example/b/z"},
+		{"Location", "https://qits.public.example:443/b/z", "https://qits.public.example/b/z"},
+		{"Location", "https://qits.public.example/c", ""},
+		{"Location", "https://qits.public.example./b/%2e%2e/c", ""},
+		// Any other port is not this service.
+		{"Location", "https://qits.public.example:9443/b/z", ""},
+		{"Location", "https://qits.public.example:0443/b/z", ""},
 		{"Location", "https://qits.public.example:/b/z", ""},
 		// Another project's host is another site.
 		{"Location", "https://nodes.public.example:8443/join", "https://nodes.public.example:8443/join"},
@@ -743,10 +749,45 @@ func TestWithoutACheckedHostNothingIsForwarded(t *testing.T) {
 	if _, _, ok := reg.Claim(sess, []string{"/b"}); !ok {
 		t.Fatal("claim")
 	}
-	h := &Handler{Registry: reg, Grants: book, PublicPort: "8443"}
+	h := &Handler{Registry: reg, Grants: book, PublicPorts: []string{"8443", "443"}}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "https://"+testHost+":8443/b", nil))
 	if w.Code != http.StatusMisdirectedRequest || reached {
 		t.Errorf("answered %d, service reached: %v", w.Code, reached)
+	}
+}
+
+// On an alias and on port 443 the origin is the name and port of the request;
+// the host and the other public port are other origins with the same routes.
+func TestALocationFollowsTheNameAndPortOfTheRequest(t *testing.T) {
+	const alias = "public.qits.example"
+	u, _ := url.Parse("/b/x")
+	at := func(name, port string) *answer {
+		return &answer{host: testHost, asked: server.Asked{Host: testHost, Name: name, Port: port},
+			publicPorts: []string{"8443", "443"}, prefix: "/b", reqURL: u}
+	}
+	for _, c := range []struct {
+		a        *answer
+		in, want string
+	}{
+		{at(alias, "443"), "/b/y", "/b/y"},
+		{at(alias, "443"), "https://" + alias + "/b/y", "/b/y"},
+		{at(alias, "443"), "https://" + alias + ":443/b/y", "/b/y"},
+		{at(alias, "443"), "https://" + alias + "/c", ""},
+		{at(alias, "443"), "https://" + alias + ":8443/b/y", "https://" + alias + ":8443/b/y"},
+		{at(alias, "443"), "https://" + alias + ":8443/c", ""},
+		{at(alias, "443"), "https://" + alias + ":08443/c", ""},
+		{at(alias, "443"), "https://" + testHost + "/b/y?q=1", "https://" + testHost + "/b/y?q=1"},
+		{at(alias, "443"), "https://" + testHost + ":8443/b/y", "https://" + testHost + ":8443/b/y"},
+		{at(alias, "443"), "https://" + testHost + "/c", ""},
+		{at(alias, "443"), "https://" + testHost + ":9443/b/y", ""},
+		{at(alias, "8443"), "https://" + alias + ":8443/b/y", "/b/y"},
+		{at(alias, "8443"), "https://" + alias + "/b/y", "https://" + alias + "/b/y"},
+		{at(testHost, "443"), "https://" + testHost + "/b/y", "/b/y"},
+		{at(testHost, "443"), "https://" + testHost + ":8443/b/%2e%2e/c", ""},
+	} {
+		if got := location(c.in, c.a); got != c.want {
+			t.Errorf("asked at %s: %s became %q, want %q", c.a.asked.Authority(), c.in, got, c.want)
+		}
 	}
 }

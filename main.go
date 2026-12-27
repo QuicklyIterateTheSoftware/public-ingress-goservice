@@ -1,5 +1,5 @@
 // Command public-ingress is the platform's public ingress: it serves one host
-// per project, <project>.public.<domain>, on port 8443: every one that its
+// per project, <project>.public.<domain>, on the ports 8443 and 443: every one that its
 // own certificate's *.public.<domain> covers. It serves only the paths that a
 // service may publish, and each only while that service is registered: the
 // service dials its own project's host through the internet, like any
@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -108,7 +107,8 @@ func run(log *slog.Logger) error {
 	started, counts := time.Now(), &stats.Stats{}
 	registry := routing.NewRegistry()
 	// The hosts served: one label below the current certificate's
-	// *.public.<domain> (it reloads). The hosts that share the limits: those
+	// *.public.<domain> (it reloads), and the aliases it names, at which no
+	// service registers (served.Host knows none). The hosts that share the limits: those
 	// with a session now (package grants keeps the set).
 	served := &hosts.Served{Leaf: certs.Leaf}
 	shared := fair.NewHosts()
@@ -134,18 +134,18 @@ func run(log *slog.Logger) error {
 	probes.AddReadiness("egress lock", egressWatch.Ready)
 
 	handler := &proxy.Handler{
-		CookieKeys: proxy.KeysFromCertificate(certs),
-		Registry:   registry,
-		Keys:       issued,
-		Grants:     book,
-		Hosts:      shared,
-		PublicPort: cfg.PublicPort,
-		Started:    started,
-		HoldWindow: cfg.HoldWindow,
-		HoldMax:    cfg.HoldMax,
-		MaxHeld:    cfg.MaxRequests,
-		Log:        log,
-		Stats:      counts,
+		CookieKeys:  proxy.KeysFromCertificate(certs),
+		Registry:    registry,
+		Keys:        issued,
+		Grants:      book,
+		Hosts:       shared,
+		PublicPorts: []string{cfg.PublicPort, cfg.SecondPort},
+		Started:     started,
+		HoldWindow:  cfg.HoldWindow,
+		HoldMax:     cfg.HoldMax,
+		MaxHeld:     cfg.MaxRequests,
+		Log:         log,
+		Stats:       counts,
 
 		Limits: proxy.Limits{
 			MaxStreams:             cfg.MaxRequests,
@@ -158,9 +158,12 @@ func run(log *slog.Logger) error {
 		},
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
-	public := server.Public(cfg.PublicAddr, server.OnlyHosts(served.Host, cfg.PublicPort, counts, handler), certs)
+	// Two listeners, one for each public port. Everything behind them is
+	// shared: the handler, the front and so every limit.
+	public := server.Public(cfg.PublicAddr, server.OnlyHosts(served.Resolve, cfg.PublicPort, counts, handler), certs)
+	second := server.Public(cfg.SecondAddr, server.OnlyHosts(served.Resolve, cfg.SecondPort, counts, handler), certs)
 	front := &server.Front{
-		Hosts: served.Host, HostSet: shared, Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
+		Hosts: served.Resolve, HostSet: shared, Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity:      cfg.MaxClientValidity,
 		LogLimiter:             &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
 		MaxRegistering:         cfg.MaxRegistering,
@@ -175,15 +178,17 @@ func run(log *slog.Logger) error {
 		MaxPendingPerSource:    cfg.MaxPendingPerSource,
 		Stats:                  counts, Log: log,
 	}
-	publicLn, err := net.Listen("tcp", cfg.PublicAddr)
+	lns, err := server.Listen(cfg.PublicAddr, cfg.SecondAddr)
 	if err != nil {
 		return err
 	}
 
-	errs := make(chan error, 2)
+	errs := make(chan error, 3)
 	go func() { errs <- plain.ListenAndServe() }()
-	go func() { errs <- front.Serve(publicLn, public) }()
-	log.Info("public-ingress listening", "plain", cfg.Addr, "public", cfg.PublicAddr, "task", cfg.TaskID)
+	go func() { errs <- front.Serve(lns[0], public) }()
+	go func() { errs <- front.Serve(lns[1], second) }()
+	log.Info("public-ingress listening", "plain", cfg.Addr, "public", cfg.PublicAddr, "publicPort", cfg.PublicPort,
+		"second", cfg.SecondAddr, "secondPort", cfg.SecondPort, "task", cfg.TaskID)
 	select {
 	case err := <-errs:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -199,7 +204,7 @@ func run(log *slog.Logger) error {
 	front.Close()
 	drain, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
 	defer cancel()
-	err = public.Shutdown(drain)
+	err = server.Shutdown(drain, public, second)
 	reg.Close()
 	_ = plain.Shutdown(context.Background())
 	counts.Log(log, cfg.SummaryInterval)

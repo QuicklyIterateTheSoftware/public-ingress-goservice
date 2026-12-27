@@ -22,7 +22,9 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
 )
 
-// Front is the one public listener (:8443, published as 8443). A client that
+// Front is the public side of every public listener (:8443 for the public
+// port 8443, :8444 for 443): each has a Serve of its own, and all share this
+// one Front, so its limits hold for them together. A client that
 // offers ALPN RegisterALPN is a claiming service: it must show a client
 // certificate that chains to Anchors, and its connection goes to Register.
 // Every other client is the public: no client certificate is asked for, and
@@ -31,8 +33,9 @@ import (
 // reach it at the public name, as anyone does (qits-3523).
 type Front struct {
 	// Hosts names the host a server name names, if it is served (in lower
-	// case, one trailing dot dropped: hosts.Served.Host): one label below
-	// the *.public.<domain> of the current certificate. A
+	// case, one trailing dot dropped: hosts.Served.Resolve): one label below
+	// the *.public.<domain> of the current certificate, or an alias of such a
+	// host. An alias takes no registration: it is refused as not served. A
 	// ClientHello whose server name is absent or not served is refused in
 	// the handshake with unrecognized_name: the public and the claiming
 	// services alike. The node's other names reach the same address. Nil
@@ -119,8 +122,7 @@ type Front struct {
 	Log           *slog.Logger
 
 	mu          sync.Mutex
-	ln          net.Listener
-	public      *chanListener
+	lns         []net.Listener // one for each Serve
 	closing     bool
 	registering chan struct{}
 	pending     *list.List
@@ -1212,7 +1214,9 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			// The whole ClientHello is in: the rest of the client's flight
 			// gets its own byte limit.
 			r.limit.allow(MaxClientFlight)
-			if _, ok := f.host(hello.ServerName); !ok {
+			host, name, ok := f.host(hello.ServerName)
+			registers := slices.Contains(hello.SupportedProtos, f.RegisterALPN)
+			if !ok || registers && name != host {
 				r.wrongName = true
 				// Go sends internal_error for a refused hello; the
 				// alert a client can understand goes first, in plain
@@ -1220,7 +1224,7 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 				_, _ = r.raw.Write(unrecognizedName)
 				return nil, errWrongName
 			}
-			if !slices.Contains(hello.SupportedProtos, f.RegisterALPN) {
+			if !registers {
 				f.helloArrived(r)
 				return public, nil
 			}
@@ -1242,10 +1246,10 @@ const afterCheck = time.Second
 
 var unrecognizedName = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70}
 
-// host is the served host of a server name.
-func (f *Front) host(serverName string) (string, bool) {
+// host is the served host of a server name, and the name (HostFunc).
+func (f *Front) host(serverName string) (host, name string, ok bool) {
 	if f.Hosts == nil {
-		return "", false
+		return "", "", false
 	}
 	return f.Hosts(serverName)
 }
@@ -1287,13 +1291,18 @@ func (f *Front) verifyWorkload(raw [][]byte) error {
 	return nil
 }
 
-// Serve accepts on ln until Close, handing public connections to srv. srv
-// must not be served elsewhere; its Shutdown ends the public side.
+// Serve accepts on ln until Close, handing public connections to srv. It may
+// run once for each listener, each with a srv of its own, which must not be
+// served elsewhere; the Shutdown of every srv ends the public side.
 func (f *Front) Serve(ln net.Listener, srv *http.Server) error {
+	public := newChanListener(ln.Addr())
 	f.mu.Lock()
-	f.ln = ln
-	f.public = newChanListener(ln.Addr())
-	public := f.public
+	if f.closing {
+		f.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
+	f.lns = append(f.lns, ln)
 	f.mu.Unlock()
 	srv.TLSConfig = PublicTLS(f.Certs)
 	srv.ConnContext = f.connContext
@@ -1318,14 +1327,14 @@ func (f *Front) Serve(ln net.Listener, srv *http.Server) error {
 	}
 }
 
-// Close stops accepting. Connections already handed on stay with their
+// Close stops accepting on every listener. Connections already handed on stay with their
 // owner: the public server's Shutdown and the registration's Close end them.
 func (f *Front) Close() {
 	f.mu.Lock()
 	f.closing = true
-	ln := f.ln
+	lns := f.lns
 	f.mu.Unlock()
-	if ln != nil {
+	for _, ln := range lns {
 		_ = ln.Close()
 	}
 }
@@ -1413,7 +1422,7 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 		_ = tc.Close()
 		return
 	}
-	host, _ := f.host(tc.ConnectionState().ServerName)
+	host, _, _ := f.host(tc.ConnectionState().ServerName)
 	if f.perSourceInit(); !f.admit(raw, tc, addr, host) {
 		_ = raw.Close()
 		return

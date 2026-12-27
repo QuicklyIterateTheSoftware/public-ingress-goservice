@@ -62,6 +62,9 @@ type env struct {
 	srv       *http.Server
 	publicURL string
 	addr      string
+	// second is the listener of the public port 443, second443 its address.
+	second    *http.Server
+	second443 string
 	public    *http.Client
 	handler   *proxy.Handler
 	// keys is what the issuers sent, per host (public-138).
@@ -159,6 +162,8 @@ type options struct {
 	// issuers are publicHost's issuer principals (public-138); those of
 	// further hosts are in more.
 	issuers []string
+	// names are in the ingress's own certificate beside *.public.example.test.
+	names []string
 	// addr reuses an address: a restarted task.
 	addr string
 	// publicCA and anchors reuse the CAs of an earlier task.
@@ -195,7 +200,7 @@ func start(t *testing.T, o options) *env {
 			{Principal: githost, Path: "/githost/public", Cookies: []string{"own"}},
 		}
 	}
-	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.public.example.test"))
+	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, append([]string{"*.public.example.test"}, o.names...)...))
 	certs := certsource.NewFileSource(certFile, keyFile)
 	if _, err := certs.Load(); err != nil {
 		t.Fatal(err)
@@ -225,7 +230,7 @@ func start(t *testing.T, o options) *env {
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	handler := &proxy.Handler{
-		Registry: registry, Keys: issued, PublicPort: port, Grants: book, Hosts: shared,
+		Registry: registry, Keys: issued, PublicPorts: []string{port, server.HTTPSPort}, Grants: book, Hosts: shared,
 		Stats: counts, Started: started, HoldWindow: o.holdWindow, HoldMax: o.holdMax, MaxHeld: o.maxRequests, Log: o.log,
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
@@ -234,12 +239,18 @@ func start(t *testing.T, o options) *env {
 	}
 	front := &server.Front{Certs: certs, Anchors: o.anchors.Pool(), RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity: config.DefaultMaxClientValidity, SharedSources: o.sharedSources, MaxConns: o.maxConns}
-	front.Hosts, front.HostSet = served.Host, shared
-	srv := server.Public("", server.OnlyHosts(served.Host, port, nil, handler), certs)
+	front.Hosts, front.HostSet = served.Resolve, shared
+	srv := server.Public("", server.OnlyHosts(served.Resolve, port, nil, handler), certs)
+	second := server.Public("", server.OnlyHosts(served.Resolve, server.HTTPSPort, nil, handler), certs)
+	secondLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	go front.Serve(ln, srv)
+	go front.Serve(secondLn, second)
 	e := &env{
 		issued:   time.Now().Add(-10 * time.Minute),
-		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler, keys: issued, book: book,
+		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, second: second, second443: secondLn.Addr().String(), handler: handler, keys: issued, book: book,
 		sites:     append([]site{{Host: publicHost, Endpoints: o.claims, Issuers: o.issuers}}, o.more...),
 		publicURL: "https://" + publicHost + ":" + port,
 		addr:      ln.Addr().String(),
@@ -253,6 +264,7 @@ func start(t *testing.T, o options) *env {
 func (e *env) stop() {
 	e.front.Close()
 	_ = e.srv.Close()
+	_ = e.second.Close()
 	e.reg.Close()
 }
 

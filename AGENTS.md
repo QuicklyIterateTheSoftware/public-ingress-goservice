@@ -15,15 +15,19 @@ No test skips: a test runs or fails.
   comes from the deployer at deploy time. A new outbound call breaks the owner's ruling; it is not a
   pact to add.
 - **It shares no network with a private service.** `exposure: isolated`; services reach it at their
-  project's public host. Never add `routes:`, `resources:` or a second listener for the services.
-- **Only the public port is published**, 8443. Never publish 8080.
+  project's public host. Never add `routes:`, `resources:` or a listener for the services alone.
+- **Only the public port is published**, 8443. Never publish 8080. 8444 is the listener of the public
+  port 443; publishing it is a release of its own (qits-5347). Both listeners share one `Front` and one
+  handler: a limit of one listener alone would double what a client may use.
 - **No auth bypass**, not even in tests: tests use a test CA and real certificates (`testpki`
   `CA.Stated` for a certificate that states paths). Missing anchors stop the start.
 - **A service is judged by its own certificate alone** (qits-5263): a certificate that states nothing,
   and a statement that is broken, of another host or another domain, grant nothing.
   Memory of a statement never lets a request through and never opens a path.
 - **Projects do not trust each other.** Every lookup takes the host of the connection
-  (`server.HostOf`, `routing.Session.Host`), never the `Host` header alone. A new limit on
+  (`server.HostOf`, `routing.Session.Host`), never the `Host` header alone. An alias
+  (`server.AskedOf(r).Name`) is only for what the service and the client read, never for a decision, a
+  key of a map or a limit. A new limit on
   everything together needs a part for each host (`internal/fair`), and a new use of memory needs a
   term in `internal/config` `Budget`.
 - **Two contracts with qits-deployments.** What a certificate may state is `publicgrant` of

@@ -87,7 +87,7 @@ const (
 type Server struct {
 	Registry *routing.Registry
 	// Served is the host a registration's server name names, if it is
-	// served (hosts.Served.Host); nil serves none.
+	// served (hosts.Served.Host, which knows no alias); nil serves none.
 	Served func(serverName string) (string, bool)
 	// Hosts are the hosts that share the sessions and the streams (package
 	// fair): those with a session now. Nil: no host has a part.

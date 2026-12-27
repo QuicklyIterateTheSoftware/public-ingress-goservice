@@ -27,7 +27,8 @@ The README of that commit has the measurements behind the limits. What differs h
 
 - Every rule is per host, and what a service may publish comes from its workload certificate alone
   (qits-5263).
-- The public port is 8443, and forwarded headers and redirects name it.
+- The public port is 8443, and 443 has a second listener. Forwarded headers and redirects name the
+  port of the listener that the client used.
 - The protocol name of a registration is `public-ingress/1`, not `qits-public/1`.
 - The projects share the limits so that none can use up another's part.
 - The cookie signatures cover the host.
@@ -41,14 +42,27 @@ The hosts served are every `<project>.public.<domain>` that is exactly one DNS l
 `*.public.<domain>` of the ingress's own current certificate (it is read again when it changes). So a
 new project needs no release of the ingress. The domain is never built in.
 
+**An alias** (qits-5347): when that certificate also has the exact name `public.<project>.<domain>`,
+beside `*.public.<domain>` of the same domain, this name is served as another name of
+`<project>.public.<domain>`. It keeps the old address of a project working. Without the name in the
+certificate there is no alias; a wildcard over it is not enough.
+
+- Routes, access, download keys, cookies, limits, counts and the status are those of the host. An
+  alias gives a client no second allowance.
+- A service sees the name that the client used, in `Host` and the forwarded headers: installed
+  clients refuse a link with another host than the one they asked.
+- No service registers at an alias: such a handshake fails like one for a host that is not served.
+- `public.public.<domain>` is the host of the project `public`, never an alias.
+
 | Request | Answer |
 |---|---|
 | TLS server name (SNI) not served, or none | the handshake fails: `unrecognized_name` |
-| `Host` (HTTP/2: `:authority`) is not exactly the server name, with no port or the public port | 421 |
+| `Host` (HTTP/2: `:authority`) is not exactly the server name, with no port or the public port of the listener | 421 |
 | a path nothing on this host states, another project's included; a host with no service at all | 401 without a valid key of the host, else 404 |
 | a path remembered of a certificate, whose service is not registered | 401 without a valid key of the host, else 503 with `Retry-After` |
 
-The server name may be in upper case. The `Host` may not, nor end with a dot; browsers send neither.
+An alias and its host are two names here: a request for one on a connection of the other gets 421. The
+server name may be in upper case. The `Host` may not, nor end with a dot; browsers send neither.
 
 All hosts share one address and one certificate, `*.public.<domain>`. So a browser may send a request
 for one host over its HTTP/2 connection to another. It gets 421 and asks again on a new connection.
@@ -147,9 +161,11 @@ protocol name, the address and the public host (with `:8443`) have to be set.
 - The longest path on a segment boundary wins. A path that a service could read in another way
   (`..`, `//`, `;`, `\`, `%2F`, `%25`, invalid UTF-8) answers 400, and so does a query with a raw space,
   control byte or non-ASCII byte.
-- The service gets `Host` and `X-Forwarded-Host` as `<host>:8443`, `X-Forwarded-Port: 8443`,
-  `X-Forwarded-Proto: https`, `Forwarded: for="_hidden";host="<host>:8443";proto=https` and
-  `X-Qits-Public-Prefix`. Client headers of these kinds are removed first, and so are `X-Qits-*` and
+- The service gets `Host` and `X-Forwarded-Host` as `<name>:8443`, `X-Forwarded-Port: 8443`,
+  `X-Forwarded-Proto: https`, `Forwarded: for="_hidden";host="<name>:8443";proto=https` and
+  `X-Qits-Public-Prefix`. `<name>` is the host or the alias that the client used. On the listener of
+  443 the port is 443, and `<name>` stands alone. Name and port come from the connection, not from the
+  client's `Host`: a request on 8443 without a port is shown with it. Client headers of these kinds are removed first, and so are `X-Qits-*` and
   names with `_`. The client's address is not passed on.
 - `Answer-Signature` is a service's signature over its answer, for clients that know its key and do not
   want to trust this service, which ends the TLS. It passes when it is an Ed25519 signature in base64url: 86 characters.
@@ -157,8 +173,10 @@ protocol name, the address and the public host (with `:8443`) have to be set.
 - Response headers pass only from an allowlist, each written anew. `Strict-Transport-Security` and a
   `Content-Security-Policy` with `frame-ancestors 'none'` and `sandbox` are always added. So a page
   has no origin of its own: no cookies or storage in scripts, no popups.
-- `Location`: on its own host only a path under the service's prefix passes, and an absolute URL must
-  name the public port (without a port it means 443, another service). Any other host needs `https`.
+- `Location`: on the name and port of the request only a path under the service's prefix passes, and
+  the client gets it without the host. The other public port, and the host when the client used its
+  alias, lead to the same routes: the path must be under the prefix there too, and the URL stays
+  absolute. Another port on these names is dropped. Any other host needs `https`.
 - Protocol upgrades and 1xx answers are not forwarded. Server-sent events are; something has to be
   sent every 60 s, and every request ends after 5 minutes.
 
@@ -270,7 +288,8 @@ because of its name.
 
 ## Limits, and how projects share them
 
-Everything a client can fill has a limit. A limit cannot be switched off.
+Everything a client can fill has a limit. A limit cannot be switched off. The two public listeners
+share every one, so a client that uses both gets no more, and the memory below is for both.
 
 Some limits are for all projects together: the memory of one container is behind them. Each is
 shared in the same way (`internal/fair`). **Half is reserved, in equal parts, one for each host. No
@@ -331,7 +350,7 @@ A container that publishes a port can still route out through the host. So the s
 1. The image runs as user 1001. Only the binary gains `NET_ADMIN`, from a file capability, and the
    deployment grants it (`cap_add: NET_ADMIN`). As root or outside a container it does not start.
 2. It installs nftables rules in its own network namespace (table `inet public_ingress`). Answers and
-   loopback pass. Every new connection out is blocked, name lookups too.
+   loopback pass, on whichever port they came in. Every new connection out is blocked, name lookups too.
 3. It tries connections that must fail: the gateway, DNS, an address beyond the route, IPv6. A TCP
    connection counts as blocked only when the rules' own reject ends it: the ICMP error
    "administratively prohibited", sent by the container's own address. The kernel limits how many
@@ -348,14 +367,20 @@ connection logs ERROR (`egress-open`) and readiness is DOWN.
 
 | Port | What | Reachable from |
 |---|---|---|
-| 8443 | TLS, HTTP/2 and HTTP/1.1, and the registration | the internet, on the node's port 8443 |
+| 8443 | TLS, HTTP/2 and HTTP/1.1, and the registration, as the public port 8443 | the internet, on the node's port 8443 |
+| 8444 | the same, as the public port 443 | nothing yet: `publishes` is `8443:8443` |
 | 8080 | `/q/health/live`, `/q/health/ready` | the container itself |
+
+443 needs a listener of its own because swarm binds only one host port to a container port in host
+mode. Both always listen; if one cannot, the service does not start. A service may register over either.
 
 It writes JSON lines to standard output, nothing else. Look for `event`: `registered`, `refused` (with
 `reason`), `issuer-keys`, `handover`, `release`, `evicted`, `session-end`, `egress-open`, and every 5 minutes
 `summary` with the counts (among them `keysRefused`, the 401s for want of a valid key, and
-`keysLimited`, the 429s of the refused-key limit). Lines about a session have its `host`. A 404 and
-a 401 are only counted.
+`keysLimited`, the 429s of the refused-key limit). `aliasRequests` is how many requests used an alias,
+and `alias` splits them by host and path of the service, whatever the answer was; `unmatched` are those
+that matched no route. They show when an old address is no longer used. A 421 is not among them. Lines
+about a session have its `host`. A 404 and a 401 are only counted.
 
 ## A release
 
@@ -371,8 +396,9 @@ with `QITS_PUBLIC_`, as in qits-public.
 
 | Variable | Default | What |
 |---|---|---|
-| `QITS_PUBLIC_PORT` | `8443` | The port the public dials. |
-| `QITS_PUBLIC_ADDR`, `QITS_HTTP_ADDR` | `:8443`, `:8080` | The listeners. |
+| `QITS_PUBLIC_ADDR`, `QITS_PUBLIC_PORT` | `:8443`, `8443` | The first public listener, and the port the public dials for it. |
+| `QITS_PUBLIC_SECOND_ADDR`, `QITS_PUBLIC_SECOND_PORT` | `:8444`, `443` | The same for the second. The ports only say what a `Host` may name; the deployment publishes. |
+| `QITS_HTTP_ADDR` | `:8080` | The listener of the health check. |
 | `QITS_TLS_RELOAD_INTERVAL` | `1m` | How often the certificate files are read again. |
 | `QITS_PUBLIC_DRAIN_TIMEOUT` | `10s` | How long running requests may finish at the stop. |
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold after a start. |
@@ -399,7 +425,7 @@ with `QITS_PUBLIC_`, as in qits-public.
 
 - The service itself starts only in its container. The tests do not need one.
 - `internal/story` runs the whole service in one process with two test CAs and small services.
-  `hosts_test.go` there has the rules between hosts, `certificates_test.go` those of the certificates'
+  `alias_test.go` there has the alias and the two listeners, `hosts_test.go` the rules between hosts, `certificates_test.go` those of the certificates'
   statements (`testpki` `CA.Stated` writes them into a workload certificate).
 - The browser tests need `chrome-headless-shell` (`npx playwright install chromium-headless-shell`)
   and fail without it. A web proxy of the machine does not matter: they switch it off for Chrome.

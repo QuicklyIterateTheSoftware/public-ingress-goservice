@@ -1,15 +1,18 @@
-// Package server builds the service's listeners: the public front (:8443,
-// the only published port, which also takes the registration of claiming
-// services) and the plain listener (:8080) for the container's health
+// Package server builds the service's listeners: the public front (:8443 for
+// the public port 8443 and :8444 for 443, which also take the registration of
+// claiming services) and the plain listener (:8080) for the container's health
 // check.
 package server
 
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"qits.wohlben.eu/public-ingress-goservice/internal/certsource"
@@ -135,39 +138,104 @@ const (
 	MaxStreamsPerConn = 16
 )
 
-// HostFunc names the served host of a TLS server name, in lower case with no
-// trailing dot, and tells whether it is served (hosts.Served.Host).
-type HostFunc func(serverName string) (host string, ok bool)
+// HostFunc names the served host of a TLS server name and the name itself,
+// both in lower case with no trailing dot, and tells whether it is served
+// (hosts.Served.Resolve). They differ when the name is an alias of the host.
+type HostFunc func(serverName string) (host, name string, ok bool)
 
 // HostList serves exactly hosts, as they are written.
 func HostList(hosts ...string) HostFunc {
-	return func(serverName string) (string, bool) {
+	return func(serverName string) (string, string, bool) {
 		name := claims.NormalHost(serverName)
 		if i := slices.Index(hosts, name); i >= 0 {
-			return hosts[i], true
+			return hosts[i], hosts[i], true
 		}
-		return "", false
+		return "", "", false
 	}
 }
 
-type hostKey struct{}
+// HTTPSPort is the port of an https URL that names none.
+const HTTPSPort = "443"
 
-// WithHost is ctx for a request on host, one served.
-func WithHost(ctx context.Context, host string) context.Context {
-	return context.WithValue(ctx, hostKey{}, host)
+// Listen opens every address, or none: the ingress does not start with a part
+// of its listeners.
+func Listen(addrs ...string) ([]net.Listener, error) {
+	var lns []net.Listener
+	for _, addr := range addrs {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			for _, open := range lns {
+				_ = open.Close()
+			}
+			return nil, err
+		}
+		lns = append(lns, ln)
+	}
+	return lns, nil
+}
+
+// Shutdown shuts srvs down at once, so that all have the whole of ctx for
+// their running requests and none takes new ones while another drains.
+func Shutdown(ctx context.Context, srvs ...*http.Server) error {
+	errs := make([]error, len(srvs))
+	var wg sync.WaitGroup
+	for i, srv := range srvs {
+		wg.Go(func() { errs[i] = srv.Shutdown(ctx) })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// Asked is where OnlyHosts found a request. Nothing in it is a copy of what
+// the client wrote.
+type Asked struct {
+	// Host is the project's host: routes, access, keys, cookies and limits
+	// go by it, always.
+	Host string
+	// Name is the name the client used: Host, or an alias of it. It is for
+	// what the service and the client read, never for a decision.
+	Name string
+	// Port is the public port of the listener the request came in on.
+	Port string
+}
+
+// Alias tells whether the client used an alias of the host.
+func (a Asked) Alias() bool { return a.Name != a.Host }
+
+// Authority is the name and port as an https URL has them: without 443.
+func (a Asked) Authority() string {
+	if a.Port == HTTPSPort {
+		return a.Name
+	}
+	return a.Name + ":" + a.Port
+}
+
+type askedKey struct{}
+
+// WithAsked is ctx for a request that came to a, a served host.
+func WithAsked(ctx context.Context, a Asked) context.Context {
+	return context.WithValue(ctx, askedKey{}, a)
+}
+
+// AskedOf is where OnlyHosts found r; its Host is "" if it did not.
+func AskedOf(r *http.Request) Asked {
+	a, _ := r.Context().Value(askedKey{}).(Asked)
+	return a
 }
 
 // HostOf is the host OnlyHosts found r on, a bare lower-case name, or "".
-func HostOf(r *http.Request) string {
-	host, _ := r.Context().Value(hostKey{}).(string)
-	return host
-}
+func HostOf(r *http.Request) string { return AskedOf(r).Host }
 
 // OnlyHosts answers 421 itself, before any routing, counting or forwarding,
 // to a request that does not name the host of its own connection: the
 // connection's server name must be served (hosts), and the request's Host
-// (HTTP/2: :authority) exactly that name, with no port or with port. What it
-// lets pass carries the host in its context (HostOf).
+// (HTTP/2: :authority) exactly that name, with no port or with port. An alias
+// and its host are two names here too. What it lets pass carries the host, the
+// name and the port in its context (AskedOf).
+//
+// port is the public port of the one listener whose requests come here. Each
+// listener has an OnlyHosts of its own, so the port is a fact of the
+// connection and never the client's word.
 //
 // All hosts share one wildcard certificate and one address, so a browser may
 // send requests for a second host over the HTTP/2 connection it has to the
@@ -177,12 +245,13 @@ func HostOf(r *http.Request) string {
 // request is not read.
 func OnlyHosts(hosts HostFunc, port string, counts *stats.Stats, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host, served := "", false
+		asked := Asked{Port: port}
+		served := false
 		if r.TLS != nil && hosts != nil {
-			host, served = hosts(r.TLS.ServerName)
+			asked.Host, asked.Name, served = hosts(r.TLS.ServerName)
 		}
 		name, p, hasPort := strings.Cut(r.Host, ":")
-		if !served || name != host || hasPort && p != port {
+		if !served || name != asked.Name || hasPort && p != port {
 			counts.Misdirected()
 			SecurityHeaders(w.Header())
 			if r.ProtoMajor == 1 {
@@ -191,8 +260,6 @@ func OnlyHosts(hosts HostFunc, port string, counts *stats.Stats, next http.Handl
 			http.Error(w, "421 the request names another host than its connection", http.StatusMisdirectedRequest)
 			return
 		}
-		// The served host's own string: what is kept per host holds no
-		// copy of the client's.
-		next.ServeHTTP(w, r.WithContext(WithHost(r.Context(), host)))
+		next.ServeHTTP(w, r.WithContext(WithAsked(r.Context(), asked)))
 	})
 }
