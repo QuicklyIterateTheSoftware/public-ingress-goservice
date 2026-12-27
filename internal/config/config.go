@@ -44,9 +44,16 @@ type Config struct {
 	// stop_grace_period; the release is stop-first, so the drain is dark).
 	DrainTimeout time.Duration
 	// PublicPort is the port the public dials (QITS_PUBLIC_PORT, default
-	// 8443, the published one). A request's Host may name no other, and the
-	// forwarded headers and redirects name it.
+	// 8443, the published one). A request's Host on this listener may name no
+	// other, and the forwarded headers and redirects name it.
 	PublicPort string
+	// SecondAddr and SecondPort are the same for the second public listener
+	// (QITS_PUBLIC_SECOND_ADDR, default :8444, and QITS_PUBLIC_SECOND_PORT,
+	// default 443). Swarm binds one host port to a container port in host mode,
+	// so 443 needs a listener of its own (qits-5347). It listens whether or
+	// not the deployment publishes it.
+	SecondAddr string
+	SecondPort string
 	// Anchors are the platform's trust anchors (QITS_TRUST_ANCHORS, PEM CA
 	// certificates, injected by the deployer), and only those: a claiming
 	// service's workload certificate must chain to one. Required.
@@ -162,11 +169,21 @@ const (
 // AnchorCrypto.BACKDATE) plus a 5 min margin.
 const DefaultMaxClientValidity = 24*time.Hour + 10*time.Minute
 
+// port reads the setting name, a port as a URL writes it.
+func port(name, def string) (string, error) {
+	p := get(name, def)
+	if n, err := strconv.ParseUint(p, 10, 16); err != nil || n == 0 || strconv.FormatUint(n, 10) != p {
+		return "", fmt.Errorf("%s: %q is not a port", name, p)
+	}
+	return p, nil
+}
+
 // Load reads the configuration from the environment.
 func Load() (Config, error) {
 	c := Config{
 		Addr:       get("QITS_HTTP_ADDR", ":8080"),
 		PublicAddr: get("QITS_PUBLIC_ADDR", ":8443"),
+		SecondAddr: get("QITS_PUBLIC_SECOND_ADDR", ":8444"),
 		CertFile:   get("QITS_TLS_CERT_FILE", DefaultCertFile),
 		KeyFile:    get("QITS_TLS_KEY_FILE", DefaultKeyFile),
 	}
@@ -177,9 +194,11 @@ func Load() (Config, error) {
 	if c.DrainTimeout, err = duration("QITS_PUBLIC_DRAIN_TIMEOUT", 10*time.Second); err != nil {
 		return c, err
 	}
-	c.PublicPort = get("QITS_PUBLIC_PORT", "8443")
-	if n, err := strconv.ParseUint(c.PublicPort, 10, 16); err != nil || n == 0 || strconv.FormatUint(n, 10) != c.PublicPort {
-		return c, fmt.Errorf("QITS_PUBLIC_PORT: %q is not a port", c.PublicPort)
+	if c.PublicPort, err = port("QITS_PUBLIC_PORT", "8443"); err != nil {
+		return c, err
+	}
+	if c.SecondPort, err = port("QITS_PUBLIC_SECOND_PORT", "443"); err != nil {
+		return c, err
 	}
 	if c.Anchors, err = Anchors(os.Getenv("QITS_TRUST_ANCHORS")); err != nil {
 		return c, err

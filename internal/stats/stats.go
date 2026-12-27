@@ -16,6 +16,7 @@ import (
 type Stats struct {
 	mu            sync.Mutex
 	served        map[string]int64
+	alias         map[string]int64
 	totals        map[string]Total // never reset, unlike all the others
 	notFound      int64
 	unavailable   int64
@@ -73,6 +74,25 @@ func (s *Stats) Served(prefix string) {
 			s.totals = map[string]Total{}
 		}
 		s.totals[prefix] = Total{Requests: s.totals[prefix].Requests + 1, Last: time.Now()}
+	})
+}
+
+// unmatched is the summary's key for the requests on an alias that matched no
+// route. A prefix always has a "/", so it is none.
+const unmatched = "unmatched"
+
+// Alias counts a request that used an alias of a host, whatever its answer,
+// on prefix as Served names it ("": it matched no route). The keys are routed
+// paths alone, so a client cannot add one.
+func (s *Stats) Alias(prefix string) {
+	s.add(func() {
+		if s.alias == nil {
+			s.alias = map[string]int64{}
+		}
+		if prefix == "" {
+			prefix = unmatched
+		}
+		s.alias[prefix]++
 	})
 }
 
@@ -151,6 +171,7 @@ func (s *Stats) HandshakeLogSuppressed() { s.add(func() { s.suppressed++ }) }
 // Summary is one interval's counts.
 type Summary struct {
 	Served                            map[string]int64
+	Alias                             map[string]int64
 	NotFound, Unavailable             int64
 	BadRequest                        int64
 	HandshakesFailed, HandshakesBusy  int64
@@ -175,7 +196,7 @@ type Summary struct {
 func (s *Stats) Take() Summary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := Summary{Served: s.served, NotFound: s.notFound, Unavailable: s.unavailable, BadRequest: s.badRequest,
+	out := Summary{Served: s.served, Alias: s.alias, NotFound: s.notFound, Unavailable: s.unavailable, BadRequest: s.badRequest,
 		HandshakesFailed: s.failed, HandshakesBusy: s.busy, HandshakeLogsSuppressed: s.suppressed,
 		HandshakesStalled: s.stalled, HandshakesShed: s.shed,
 		PublicHandshakesShed: s.publicShed, ConnectionsRefused: s.connRefused, StreamsRefused: s.streamFull, ConnectionsEvicted: s.connEvicted,
@@ -184,6 +205,7 @@ func (s *Stats) Take() Summary {
 	if out.Served == nil {
 		out.Served = map[string]int64{}
 	}
+	s.alias = nil
 	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.busy, s.suppressed, s.stalled, s.shed = nil, 0, 0, 0, 0, 0, 0, 0, 0
 	s.publicShed, s.connRefused, s.streamFull, s.connEvicted, s.tooLarge, s.evicted, s.forwardFailed, s.rateLimited = 0, 0, 0, 0, 0, 0, 0, 0
 	s.wrongName, s.misdirected, s.keyRefused, s.keyLimited = 0, 0, 0, 0
@@ -193,17 +215,11 @@ func (s *Stats) Take() Summary {
 // Log writes one summary line and starts the next interval.
 func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
 	sum := s.Take()
-	prefixes := make([]string, 0, len(sum.Served))
-	for p := range sum.Served {
-		prefixes = append(prefixes, p)
-	}
-	sort.Strings(prefixes)
-	served := make([]any, 0, len(prefixes))
-	for _, p := range prefixes {
-		served = append(served, slog.Int64(p, sum.Served[p]))
-	}
+	served, _ := byPrefix(sum.Served)
+	// The total is always there; slog leaves an empty group out.
+	alias, aliasRequests := byPrefix(sum.Alias)
 	log.Info("public traffic summary", "event", "summary", "interval", interval.String(),
-		slog.Group("served", served...), "notFound", sum.NotFound, "unavailable", sum.Unavailable,
+		slog.Group("served", served...), "aliasRequests", aliasRequests, slog.Group("alias", alias...), "notFound", sum.NotFound, "unavailable", sum.Unavailable,
 		"badRequest", sum.BadRequest, "registrationHandshakesFailed", sum.HandshakesFailed,
 		"registrationHandshakesBusy", sum.HandshakesBusy,
 		"registrationHandshakeLogsSuppressed", sum.HandshakeLogsSuppressed,
@@ -213,6 +229,20 @@ func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
 		"requestsEvicted", sum.RequestsEvicted, "forwardsFailed", sum.ForwardsFailed, "rateLimited", sum.RateLimited,
 		"handshakesWrongName", sum.HandshakesWrongName, "misdirected", sum.Misdirected,
 		"keysRefused", sum.KeysRefused, "keysLimited", sum.KeysLimited)
+}
+
+// byPrefix is counts as log attributes, sorted, and their sum.
+func byPrefix(counts map[string]int64) (attrs []any, sum int64) {
+	prefixes := make([]string, 0, len(counts))
+	for p := range counts {
+		prefixes = append(prefixes, p)
+	}
+	sort.Strings(prefixes)
+	for _, p := range prefixes {
+		attrs = append(attrs, slog.Int64(p, counts[p]))
+		sum += counts[p]
+	}
+	return attrs, sum
 }
 
 // Run writes a summary every interval until ctx ends.

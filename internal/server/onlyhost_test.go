@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"crypto/tls"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -97,5 +98,68 @@ func TestAMisdirectedRequestClosesOnlyHTTP1(t *testing.T) {
 		if got := w.Header().Get("Connection"); got != want {
 			t.Errorf("HTTP/%d: Connection %q, want %q", major, got, want)
 		}
+	}
+}
+
+// The port is the listener's: on the one for 443 a Host names none or 443.
+func TestOnlyHostsTakesThePortOfItsListener(t *testing.T) {
+	const alias = "public.qits.example.test"
+	resolve := func(name string) (string, string, bool) { return oneHost, name, name == alias || name == oneHost }
+	for _, c := range []struct {
+		port, sni, host, authority string // authority "": 421
+	}{
+		{"443", oneHost, oneHost, oneHost},
+		{"443", oneHost, oneHost + ":443", oneHost},
+		{"443", oneHost, oneHost + ":8443", ""},
+		{"443", oneHost, oneHost + ":", ""},
+		{"443", oneHost, oneHost + ":0443", ""},
+		{"443", alias, alias, alias},
+		{"8443", alias, alias, alias + ":8443"},
+		{"8443", alias, alias + ":8443", alias + ":8443"},
+		{"8443", alias, alias + ":443", ""},
+		{"443", alias, oneHost, ""},
+		{"443", oneHost, alias, ""},
+	} {
+		var got server.Asked
+		h := server.OnlyHosts(resolve, c.port, nil, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = server.AskedOf(r) }))
+		r := httptest.NewRequest("GET", "https://x/x", nil)
+		r.Host, r.TLS = c.host, &tls.ConnectionState{ServerName: c.sni}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if c.authority == "" {
+			if w.Code != 421 || got != (server.Asked{}) {
+				t.Errorf("port %s, server name %s, Host %s: %d, passed as %+v", c.port, c.sni, c.host, w.Code, got)
+			}
+			continue
+		}
+		if w.Code != 200 || got.Authority() != c.authority || got.Host != oneHost || got.Port != c.port || got.Alias() != (c.sni == alias) {
+			t.Errorf("port %s, server name %s, Host %s: %d %+v", c.port, c.sni, c.host, w.Code, got)
+		}
+	}
+}
+
+// The start needs every listener: when one address is taken, the others are
+// given back.
+func TestListenOpensAllOrNone(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := free.Addr().String()
+	free.Close()
+	if lns, err := server.Listen(addr, taken.Addr().String()); err == nil || lns != nil {
+		t.Fatalf("listens on %v with an address taken", lns)
+	}
+	lns, err := server.Listen(addr, "127.0.0.1:0")
+	if err != nil || len(lns) != 2 {
+		t.Fatalf("%v %v", lns, err)
+	}
+	for _, ln := range lns {
+		ln.Close()
 	}
 }

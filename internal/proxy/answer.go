@@ -71,12 +71,13 @@ var quietlyDropped = map[string]bool{"Date": true, "Server": true, "Strict-Trans
 
 // answer is what the builders need to know of one forwarded request.
 type answer struct {
-	host    string   // the project's public host, a bare lower-case name
-	port    string   // the public port, as digits
-	prefix  string   // the claimed prefix that matched
-	reqURL  *url.URL // the public request's URL
-	browser string   // the request's browser secret (browserSecret), or ""
-	renew   bool     // the request held more than one: the answer sets a new one
+	host        string       // the project's public host, a bare lower-case name
+	asked       server.Asked // the name and port that the client used
+	publicPorts []string     // the public ports of all listeners, as digits
+	prefix      string       // the claimed prefix that matched
+	reqURL      *url.URL     // the public request's URL
+	browser     string       // the request's browser secret (browserSecret), or ""
+	renew       bool         // the request held more than one: the answer sets a new one
 }
 
 // answerWriter sits between the reverse proxy and the client. It swallows
@@ -370,13 +371,15 @@ func oneOf(allowed ...string) func(string, *answer) string {
 	}
 }
 
-// location builds a Location anew. On the public origin only a path under
-// the claimed prefix passes, written as a path without the host; another
-// host only over https, written as a new absolute URL. Anything that
+// location builds a Location anew. On the origin of the request (the name and
+// port the client used) only a path under the claimed prefix passes, written
+// as a path without the host. The other public port, and the host of an alias,
+// are other origins but the same routes: the path has to be under the prefix
+// there too, and the URL stays absolute. Another host passes only over https,
+// written as a new absolute URL. Anything that
 // url.Parse and a browser's (WHATWG) parser could read differently is
 // refused: spaces, tabs, backslashes, "https:host" and "https:///host"
-// forms, user information, another port than the public one on the public
-// host (without a port the URL means 443).
+// forms, user information, a port on the public host that is not public.
 // Relative references are resolved against the public request here.
 func location(v string, a *answer) string {
 	if v == "" || strings.ContainsAny(v, " \t\\") || !printable(v) {
@@ -403,29 +406,29 @@ func location(v string, a *answer) string {
 	default:
 		return ""
 	}
-	host := ""
+	host, own := "", same
 	if !same {
 		var ok bool
 		if host, ok = normalHost(u.Host); !ok {
 			return ""
 		}
-		// a.host is a bare lower-case name, checked at start (claims). The
-		// port must be the public one: the same name on another port is
-		// not this service.
-		if name, port, _ := strings.Cut(host, ":"); name == a.host {
+		// Both are bare lower-case names (package hosts). The same name on
+		// another port is not this service; "08443" is one too, which a
+		// browser reads as 8443.
+		if name, port, _ := strings.Cut(host, ":"); name == a.asked.Name || name == a.host {
 			if port == "" {
-				port = "443"
+				port = server.HTTPSPort
 			}
-			if port != a.port {
+			if !slices.Contains(a.publicPorts, port) {
 				return ""
 			}
-			same = true
+			own, same = true, name == a.asked.Name && port == a.asked.Port
 		}
 	}
+	if own && (!routing.Covers(a.prefix, u.Path) || !canonical(u)) {
+		return ""
+	}
 	if same {
-		if !routing.Covers(a.prefix, u.Path) || !canonical(u) {
-			return ""
-		}
 		return (&url.URL{Path: u.Path, RawQuery: u.RawQuery, Fragment: u.Fragment}).String()
 	}
 	return (&url.URL{Scheme: "https", Host: host, Path: u.Path, RawQuery: u.RawQuery, Fragment: u.Fragment}).String()

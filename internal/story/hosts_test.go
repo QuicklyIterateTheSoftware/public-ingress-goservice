@@ -172,7 +172,7 @@ func TestEachHostServesItsOwnPaths(t *testing.T) {
 }
 
 // Host and server name must agree, over HTTP/2 and HTTP/1.1; the port may be
-// absent or the public one.
+// absent or the public one of the listener.
 func TestAHostOtherThanTheConnectionsIsRefused(t *testing.T) {
 	e := start(t, twoHosts())
 	serveBoth(t, e)
@@ -190,7 +190,10 @@ func TestAHostOtherThanTheConnectionsIsRefused(t *testing.T) {
 			{nodesHost, publicHost + ":" + port, 421},
 			{nodesHost, strings.ToUpper(nodesHost) + ":" + port, 421},
 			{nodesHost, nodesHost + ".:" + port, 421},
-			{nodesHost, nodesHost + ":443", 421},
+			{nodesHost, nodesHost + ":443", 421}, // the other listener's
+			{nodesHost, nodesHost + ":0443", 421},
+			{nodesHost, nodesHost + ":", 421},
+			{nodesHost, nodesHost + ":80", 421},
 			{nodesHost, "other.public.example.test:" + port, 421},
 		} {
 			res, got := ask(t, e.client(tc.sni, h2, nil), "https://"+publicHost+":"+port+"/shared", tc.host)
@@ -459,8 +462,8 @@ func TestARedirectBuiltFromTheForwardedHostWorks(t *testing.T) {
 	for path, want := range map[string]string{
 		"/join/own":    "/join/done",
 		"/join/path":   "/join/done",
-		"/join/noport": "", // that is port 443, another service
-		"/join/away":   "", // outside its own path
+		"/join/noport": "https://" + nodesHost + "/join/done", // the other public port
+		"/join/away":   "",                                    // outside its own path
 		"/join/other":  "https://" + publicHost + ":" + port + "/git",
 	} {
 		res, _ := ask(t, e.client("", true, nil), "https://"+nodesHost+":"+port+path, "")

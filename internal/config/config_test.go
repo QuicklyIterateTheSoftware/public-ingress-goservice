@@ -13,7 +13,7 @@ import (
 
 func setAll(t *testing.T, anchors string) {
 	for _, name := range []string{"QITS_HTTP_ADDR", "QITS_PUBLIC_ADDR", "QITS_TLS_CERT_FILE", "QITS_TLS_KEY_FILE", "QITS_TLS_RELOAD_INTERVAL", "QITS_PUBLIC_DRAIN_TIMEOUT",
-		"QITS_PUBLIC_PORT", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID", "QITS_PUBLIC_STATUS_PRINCIPAL",
+		"QITS_PUBLIC_PORT", "QITS_PUBLIC_SECOND_ADDR", "QITS_PUBLIC_SECOND_PORT", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID", "QITS_PUBLIC_STATUS_PRINCIPAL",
 		"QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL", "QITS_PUBLIC_SUMMARY_INTERVAL",
 		"QITS_PUBLIC_MAX_REGISTERING", "QITS_PUBLIC_HANDSHAKE_TIMEOUT", "QITS_PUBLIC_SLOT_WAIT", "QITS_PUBLIC_CERT_TIMEOUT", "QITS_PUBLIC_MAX_PENDING",
 		"QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", "QITS_PUBLIC_MAX_SESSIONS", "QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL",
@@ -37,6 +37,7 @@ func TestDefaults(t *testing.T) {
 	}
 	if c.Addr != ":8080" || c.PublicAddr != ":8443" || c.CertFile != DefaultCertFile || c.KeyFile != DefaultKeyFile ||
 		c.CertInterval != time.Minute || c.DrainTimeout != 10*time.Second || c.PublicPort != "8443" ||
+		c.SecondAddr != ":8444" || c.SecondPort != "443" ||
 		c.HoldWindow != 30*time.Second || c.HoldMax != 10*time.Second || c.TaskID == "" ||
 		c.MaxClientValidity != 24*time.Hour+10*time.Minute || c.FailureBurst != 20 || c.FailureRefill != 3*time.Second ||
 		c.SummaryInterval != 5*time.Minute || c.MaxRegistering != 64 || c.HandshakeTimeout != 10*time.Second ||
@@ -65,6 +66,7 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"a public port of 0":                 func() { t.Setenv("QITS_PUBLIC_PORT", "0") },
 		"a public port with a zero in front": func() { t.Setenv("QITS_PUBLIC_PORT", "08443") },
 		"a public port that is an address":   func() { t.Setenv("QITS_PUBLIC_PORT", ":8443") },
+		"a second port that is no port":      func() { t.Setenv("QITS_PUBLIC_SECOND_PORT", "0443") },
 		"a public port too high":             func() { t.Setenv("QITS_PUBLIC_PORT", "65536") },
 		"no anchors":                         func() { t.Setenv("QITS_TRUST_ANCHORS", "") },
 		"a leaf as anchor":                   func() { t.Setenv("QITS_TRUST_ANCHORS", leafPEM) },

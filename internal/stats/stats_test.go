@@ -19,6 +19,9 @@ func TestTheSummaryLineCarriesTheCountsAndResets(t *testing.T) {
 	s.Unavailable()
 	s.Unavailable()
 	s.BadRequest()
+	s.Alias("host/a")
+	s.Alias("host/a")
+	s.Alias("")
 	s.HandshakeFailed()
 	s.HandshakeBusy()
 	s.HandshakeLogSuppressed()
@@ -34,7 +37,11 @@ func TestTheSummaryLineCarriesTheCountsAndResets(t *testing.T) {
 		line["registrationHandshakesBusy"] != 1.0 || line["registrationHandshakeLogsSuppressed"] != 1.0 || line["interval"] != "5m0s" {
 		t.Fatalf("%s", buf.String())
 	}
-	if next := s.Take(); len(next.Served) != 0 || next.NotFound != 0 || next.Unavailable != 0 {
+	alias := line["alias"].(map[string]any)
+	if line["aliasRequests"] != 3.0 || len(alias) != 2 || alias["host/a"] != 2.0 || alias["unmatched"] != 1.0 {
+		t.Fatalf("the requests on an alias: %s", buf.String())
+	}
+	if next := s.Take(); len(next.Served) != 0 || len(next.Alias) != 0 || next.NotFound != 0 || next.Unavailable != 0 {
 		t.Fatalf("not reset: %+v", next)
 	}
 	// The totals go on over the summaries.
