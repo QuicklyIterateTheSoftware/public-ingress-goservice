@@ -68,3 +68,6 @@ memory: 352m
 # chain to them. It refuses to start without the anchors.
 tls: own
 certificate_reload: restart
+
+rollback_floor: 2026.1225.221506
+rollback_floor_reason: oldest compatible release on the current platform estate (qits-5516); stop-first also requires acceptDowntime
