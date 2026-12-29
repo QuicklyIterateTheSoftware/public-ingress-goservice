@@ -153,8 +153,8 @@ on any served host. It needs no path there and claims nothing. The answer is one
   session ends after 10 s in any case, unless it holds a claim. A session that only read the status is not logged.
 - From any other application `status` is an unknown op: ignored, and ten of them end the session.
 
-The client is `publicclaim` of qits-integrations-golib. Its defaults are those of qits-public: the
-protocol name, the address and the public host (with `:8443`) have to be set.
+The client is `public-ingress-golib` (package `publicingress`), which also defines the shared
+control and status protocol types.
 
 ## Forwarding
 
@@ -251,7 +251,7 @@ issuer **of that host**. A certificate states `open` or `key` for each path; the
   the session's first granted claim, two control lines:
   `{"op":"ended","ended":[{"id":"<22-character key id>","until":<Unix seconds>}, ...]}` (1 to 256
   entries) and `{"op":"issuer-keys","keys":["<base64url 32-byte Ed25519 public key>", ...]}` (1 to
-  4). The client is `publicclaim` of qits-integrations-golib with `Options.Issuer`: it sends its whole
+  4). The client is `public-ingress-golib` with `Options.Issuer`: it sends its whole
   ended backlog first, then `issuer-keys`, then each key id as it ends (a token redeemed or revoked).
   A public key verifies only once it came in `issuer-keys`, so after a restart of the ingress, which
   forgets everything, no used key verifies. An accepted `issuer-keys` line replaces that issuer's

@@ -22,18 +22,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-golib"
 	"qits.wohlben.eu/qits-integrations-golib/publicgrant"
 )
 
 // The refusal reasons of the registration API (contract C3).
 const (
-	NotDeclared = "not-declared"
-	HeldByOther = "held-by-other"
-	BadIdentity = "bad-identity"
-	Reserved    = "reserved"
+	NotDeclared = publicingress.NotDeclared
+	HeldByOther = publicingress.HeldByOther
+	BadIdentity = publicingress.BadIdentity
+	Reserved    = publicingress.Reserved
 	// Draining: this task is stopping; the service dials again and reaches
 	// the task that replaces it.
-	Draining = "draining"
+	Draining = publicingress.Draining
 )
 
 var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)

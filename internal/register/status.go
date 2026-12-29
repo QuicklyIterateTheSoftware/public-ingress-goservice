@@ -8,62 +8,26 @@ import (
 	"slices"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-golib"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 )
 
 // StatusMessage answers the op `status`: what is routed now and what was
 // forwarded since the start. It is a type of its own, so that Message, which
 // reads what a client sends, knows no field it did not know before.
-type StatusMessage struct {
-	Op     string `json:"op"`
-	Status Status `json:"status"`
-}
+type StatusMessage = publicingress.StatusMessage
 
 // Status is the state of every endpoint. It names routes, the paths the
 // certificates state or stated, and nothing a client sent: no address, no
 // query, no request path.
-type Status struct {
-	// StartedAt tells one process from the next: the counts start there.
-	StartedAt time.Time `json:"startedAt"`
-	Now       time.Time `json:"now"`
-	// Paths are sorted by host, then path, then principal.
-	Paths []PathStatus `json:"paths"`
-	// Conflicts are two applications that claim one path on one host
-	// (qits-5263, section 6), sorted; always present, [] when none. The
-	// deployer reads exactly this shape.
-	Conflicts []ConflictStatus `json:"conflicts"`
-}
+type Status = publicingress.Status
 
 // ConflictStatus is one conflict: holder keeps path on host, claimant was
 // refused held-by-other since Since (first seen).
-type ConflictStatus struct {
-	Host     string    `json:"host"`
-	Path     string    `json:"path"`
-	Holder   string    `json:"holder"`
-	Claimant string    `json:"claimant"`
-	Since    time.Time `json:"since"`
-}
+type ConflictStatus = publicingress.ConflictStatus
 
 // PathStatus is one endpoint.
-type PathStatus struct {
-	Host      string `json:"host"`
-	Path      string `json:"path"`
-	Principal string `json:"principal"`
-	// Live: at least one session is routed there. LiveSince is since when
-	// without a gap: a hand-over between two sessions does not move it.
-	Live      bool      `json:"live"`
-	LiveSince time.Time `json:"liveSince,omitzero"`
-	Sessions  int       `json:"sessions"`
-	// Requests are those forwarded since StartedAt; it never goes down.
-	Requests      int64     `json:"requests"`
-	LastRequestAt time.Time `json:"lastRequestAt,omitzero"`
-	// Source is where the path comes from: always "certificate".
-	Source string `json:"source"`
-	// Remembered: the remembered statement of the application's newest
-	// certificate names the path (package grants); with live false its
-	// service is away, and it answers 503.
-	Remembered bool `json:"remembered,omitzero"`
-}
+type PathStatus = publicingress.PathStatus
 
 // statusTimeout bounds the wait for the one place to answer in, and then the
 // answer: a client that does not read it loses its session.
@@ -133,7 +97,7 @@ func (s *Server) answerStatus(c *conn) bool {
 	case <-wait.C:
 		return false
 	}
-	err := c.sendStatus(StatusMessage{Op: "status", Status: s.status()})
+	err := c.sendStatus(StatusMessage{Op: publicingress.OpStatus, Status: s.status()})
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() && s.rare(StatusUnread) {
 		s.log().Warn("ended a session that did not read its status in time", "event", "refused", "reason", StatusUnread,
