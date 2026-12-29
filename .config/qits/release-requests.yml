@@ -1,0 +1,1 @@
+manual-deploy: "public-ingress is stop-first and cuts all public connections briefly: the desk starts it"
