@@ -66,8 +66,13 @@ var answerHeaders = map[string]func(v string, a *answer) string{
 
 // quietlyDropped are dropped without a count or a warning: public-ingress
 // writes its own (Date, Strict-Transport-Security), or they say nothing a
-// client needs (Server).
-var quietlyDropped = map[string]bool{"Date": true, "Server": true, "Strict-Transport-Security": true}
+// client needs (Server, Docker-Content-Digest).
+var quietlyDropped = map[string]bool{
+	"Date":                      true,
+	"Docker-Content-Digest":     true,
+	"Server":                    true,
+	"Strict-Transport-Security": true,
+}
 
 // answer is what the builders need to know of one forwarded request.
 type answer struct {
@@ -177,7 +182,7 @@ func (h *Handler) answerHeaders(in http.Header, a *answer, sess *routing.Session
 		}
 	}
 	if dropped != "" && sess.FirstWarning(routing.WarnHeader) {
-		h.log().Warn("dropped a response header outside the allowlist or with a value public-ingress does not write; later ones of this session are counted in its session-end line",
+		h.log().Warn("dropped a response header outside the allowlist or with a value public-ingress does not write; add it to answerHeaders or quietlyDropped in public-ingress-goservice or stop sending it from the service (later ones of this session are counted in its session-end line)",
 			"session", sess.ID, "serial", sess.Serial, "host", a.host, "prefix", a.prefix, "header", cut(dropped, 64))
 	}
 	if cookies := h.cookies(in.Values("Set-Cookie"), a, sess); len(cookies) > 0 {

@@ -170,7 +170,10 @@ protocol name, the address and the public host (with `:8443`) have to be set.
 - `Answer-Signature` is a service's signature over its answer, for clients that know its key and do not
   want to trust this service, which ends the TLS. It passes when it is an Ed25519 signature in base64url: 86 characters.
   `TestAnAnswerOfNodesControlArrivesWithItsSignature` sends a recorded answer of nodes-control through.
-- Response headers pass only from an allowlist, each written anew. `Strict-Transport-Security` and a
+- Response headers pass only from an allowlist, each written anew. `Date`, `Server`,
+  `Docker-Content-Digest` and the service's `Strict-Transport-Security` are dropped quietly without
+  a warning or count; other dropped headers log a WARN on the first drop per session and are counted
+  in `session-end` (`droppedHeaders`). `Strict-Transport-Security` and a
   `Content-Security-Policy` with `frame-ancestors 'none'` and `sandbox` are always added. So a page
   has no origin of its own: no cookies or storage in scripts, no popups.
 - `Location`: on the name and port of the request only a path under the service's prefix passes, and
