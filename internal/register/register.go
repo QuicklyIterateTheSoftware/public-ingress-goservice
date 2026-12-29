@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"qits.wohlben.eu/public-ingress-golib"
 	"qits.wohlben.eu/public-ingress-goservice/internal/bounded"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/grants"
@@ -46,41 +47,22 @@ import (
 )
 
 // ALPN is the registration protocol's name.
-const ALPN = "public-ingress/1"
+const ALPN = publicingress.ALPN
 
 // principalScheme starts the principal URI SAN of a workload certificate:
 // urn:qits:principal:<kind>:<name>.
 const principalScheme = "qits:principal:"
 
 // Message is one control-stream line, either way.
-type Message struct {
-	Op       string   `json:"op"`
-	Prefixes []string `json:"prefixes,omitempty"`
-	Service  string   `json:"service,omitempty"`
-	Version  string   `json:"version,omitempty"`
-	Task     string   `json:"task,omitempty"`
-	// Instance is the claiming task's own name (its host name), sent in
-	// claim; it tells a hand-over between tasks from a second session.
-	Instance string `json:"instance,omitempty"`
-	Reason   string `json:"reason,omitempty"`
-	Prefix   string `json:"prefix,omitempty"`
-	// Keys are an issuer's Ed25519 public keys (op issuer-keys), base64url
-	// of 32 bytes each (qits-5197).
-	Keys []string `json:"keys,omitempty"`
-	// Ended are key ids an issuer ended (op ended).
-	Ended []EndedKey `json:"ended,omitempty"`
-}
+type Message = publicingress.Message
 
 // EndedKey is one key id an issuer ended, and until when it is held.
-type EndedKey struct {
-	ID    string `json:"id"`
-	Until int64  `json:"until"`
-}
+type EndedKey = publicingress.EndedID
 
 // The issuer ops (qits-5197).
 const (
-	OpIssuerKeys = "issuer-keys"
-	OpEnded      = "ended"
+	OpIssuerKeys = publicingress.OpIssuerKeys
+	OpEnded      = publicingress.OpEnded
 )
 
 // Server accepts the claiming services.
@@ -328,7 +310,7 @@ func (s *Server) Drain() {
 	conns := s.list()
 	s.mu.Unlock()
 	for _, c := range conns {
-		go c.send(Message{Op: "goaway"})
+		go c.send(Message{Op: publicingress.OpGoaway})
 	}
 	if len(conns) > 0 {
 		s.log().Info("said goaway to every claiming session", "sessions", len(conns))
@@ -376,7 +358,7 @@ const (
 	ControlFlood = "control-flood"
 	// CertificateExpired ends a session at its certificate's NotAfter, and
 	// refuses a claim from drainLead before it.
-	CertificateExpired = "certificate-expired"
+	CertificateExpired = publicingress.CertificateExpired
 	// IssuersFull refuses an issuer line of an issuer that is not held
 	// while keys.MaxIssuers others are (a strike).
 	IssuersFull = "issuers-full"
@@ -720,7 +702,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 			s.log().Info("said goaway to a session whose certificate nears its end; its client dials again with its renewed one",
 				"event", "certificate-handover", "session", sess.ID, "principal", sess.Principal,
 				"instance", sess.Label().Instance, "serial", sess.Serial, "notAfter", end.UTC().Format(time.RFC3339))
-			_ = c.send(Message{Op: "goaway"})
+			_ = c.send(Message{Op: publicingress.OpGoaway})
 		})
 		defer t.Stop()
 	}
@@ -756,7 +738,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 			return
 		}
 		switch m.Op {
-		case "claim":
+		case publicingress.OpClaim:
 			expiring := !time.Now().Before(drain)
 			if expiring {
 				// Checked again on every claim: a timer runs on the
@@ -765,7 +747,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 				s.log().Warn("refused a claim: the certificate is within its last 1/12 (at most 1 min) before NotAfter; the client must dial with its renewed certificate",
 					"event", "refused", "reason", CertificateExpired, "session", sess.ID, "principal", sess.Principal,
 					"serial", sess.Serial, "notAfter", end.UTC().Format(time.RFC3339))
-				_ = c.send(Message{Op: "refused", Reason: CertificateExpired, Prefix: firstOr(m.Prefixes)})
+				_ = c.send(Message{Op: publicingress.OpRefused, Reason: CertificateExpired, Prefix: firstOr(m.Prefixes)})
 			}
 			if expiring || !s.claim(c, m) {
 				// Let a refusal reach the client before the session ends:
@@ -779,13 +761,13 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 			}
 		case OpIssuerKeys, OpEnded:
 			s.issuerLine(c, m)
-		case "release":
+		case publicingress.OpRelease:
 			c.strikes++
 			s.Registry.Release(sess)
 			c.held, c.label = "", ""
 			s.log().Info("a claiming session released its prefixes", "event", "release", "session", sess.ID,
 				"principal", sess.Principal, "instance", sess.Label().Instance, "serial", sess.Serial)
-		case "status":
+		case publicingress.OpStatus:
 			// Once per session, and for one application only.
 			if s.StatusPrincipal == "" || sess.Principal != s.StatusPrincipal || c.asked.Load() {
 				s.unknownOp(c, m.Op)
@@ -991,7 +973,7 @@ func (s *Server) claim(c *conn, m Message) bool {
 	if prefixes == nil {
 		prefixes = []string{}
 	}
-	return c.send(Message{Op: "claimed", Prefixes: prefixes, Task: s.TaskID}) == nil
+	return c.send(Message{Op: publicingress.OpClaimed, Prefixes: prefixes, Task: s.TaskID}) == nil
 }
 
 // handOver logs, once per prefix, a session that joins a prefix another task
@@ -1046,7 +1028,7 @@ func (s *Server) refuse(c *conn, reason, prefix string) bool {
 		s.log().Warn("refused a claim", "event", "refused", "session", c.session.ID, "host", c.session.Host, "principal", c.session.Principal,
 			"instance", l.Instance, "serial", c.session.Serial, "service", l.Service, "reason", reason, "prefix", short(prefix))
 	}
-	return c.send(Message{Op: "refused", Reason: reason, Prefix: prefix}) == nil
+	return c.send(Message{Op: publicingress.OpRefused, Reason: reason, Prefix: prefix}) == nil
 }
 
 // Principal reads the one principal URI SAN of a workload certificate and

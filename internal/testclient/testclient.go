@@ -1,7 +1,7 @@
 // Package testclient is a small claiming service for the story tests: the
 // client side of the registration API (contract C3), dialling the public
 // port with ALPN public-ingress/1 and a workload certificate. The real client is
-// qits-integrations-golib publicclaim. Test support only.
+// public-ingress-golib. Test support only.
 package testclient
 
 import (
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"qits.wohlben.eu/public-ingress-golib"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
 )
 
@@ -93,13 +94,13 @@ func (c *Client) read() {
 		if json.Unmarshal(s.Bytes(), &m) != nil {
 			return
 		}
-		if m.Op == "revoked" || m.Op == "goaway" {
+		if m.Op == publicingress.OpRevoked || m.Op == publicingress.OpGoaway {
 			c.mu.Lock()
 			c.revoked = append(c.revoked, m)
 			c.mu.Unlock()
 			continue
 		}
-		if m.Op == "status" {
+		if m.Op == publicingress.OpStatus {
 			var st register.StatusMessage
 			if json.Unmarshal(s.Bytes(), &st) != nil {
 				return
@@ -136,7 +137,7 @@ func (c *Client) SendRaw(line string) error {
 
 // Claim sends a claim and returns the answer.
 func (c *Client) Claim(prefixes ...string) (register.Message, error) {
-	if err := c.send(register.Message{Op: "claim", Prefixes: prefixes, Service: "test", Version: "0", Instance: c.instance}); err != nil {
+	if err := c.send(register.Message{Op: publicingress.OpClaim, Prefixes: prefixes, Service: "test", Version: "0", Instance: c.instance}); err != nil {
 		return register.Message{}, err
 	}
 	select {
@@ -154,7 +155,7 @@ func (c *Client) Claim(prefixes ...string) (register.Message, error) {
 // comes within d: an ingress that does not answer this application says
 // nothing.
 func (c *Client) Status(d time.Duration) (register.Status, error) {
-	if err := c.send(register.Message{Op: "status"}); err != nil {
+	if err := c.send(register.Message{Op: publicingress.OpStatus}); err != nil {
 		return register.Status{}, err
 	}
 	select {
@@ -232,7 +233,7 @@ func (l *listener) Addr() net.Addr { return l.sess.Addr() }
 // Release sends `release`, lets the running requests finish, then closes the
 // session: what a claiming service does on shutdown.
 func (c *Client) Release(ctx context.Context) error {
-	if err := c.send(register.Message{Op: "release"}); err != nil {
+	if err := c.send(register.Message{Op: publicingress.OpRelease}); err != nil {
 		return err
 	}
 	// Give public-ingress the release before the listener stops accepting.

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-golib"
 	"qits.wohlben.eu/qits-integrations-golib/downloadkey"
 )
 
@@ -31,8 +32,8 @@ const (
 	// one whose until is nearest goes first.
 	MaxEnded = 4096
 	// MaxKeysPerLine and MaxEndedPerLine bound one control line.
-	MaxKeysPerLine  = 4
-	MaxEndedPerLine = 256
+	MaxKeysPerLine  = publicingress.MaxIssuerKeys
+	MaxEndedPerLine = publicingress.MaxEndedPerLine
 	// CostPerIssuer bounds the memory of one (host, issuer) at its most:
 	// MaxEnded ids of about 150 bytes each (an entry, its map slot and heap
 	// slot) and four keys, rounded up (config.Budget;

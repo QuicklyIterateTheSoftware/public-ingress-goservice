@@ -25,6 +25,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"qits.wohlben.eu/public-ingress-golib"
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/grants"
@@ -35,7 +36,7 @@ import (
 )
 
 // PrefixHeader names the claimed prefix a request matched (contract C4).
-const PrefixHeader = "X-Qits-Public-Prefix"
+const PrefixHeader = publicingress.PrefixHeader
 
 // Handler is the public handler.
 type Handler struct {

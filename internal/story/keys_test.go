@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"qits.wohlben.eu/public-ingress-golib"
 	"qits.wohlben.eu/public-ingress-goservice/internal/claims"
 	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
 	"qits.wohlben.eu/public-ingress-goservice/internal/testclient"
 	"qits.wohlben.eu/qits-integrations-golib/downloadkey"
-	"qits.wohlben.eu/qits-integrations-golib/publicclaim"
 )
 
 // Download keys (public-138, as qits-public's qits-5197): a path that its
@@ -556,7 +556,7 @@ func TestARestartedIngressRefusesAnEndedKeyFromTheBacklog(t *testing.T) {
 	}
 }
 
-// The library's issuer (publicclaim Options.Issuer, ServeIngress) against
+// The library's issuer (publicingress Options.Issuer, Serve) against
 // this ingress: its backlog and keys arrive, a key it ends later stops.
 func TestTheLibrarysIssuerSendsItsKeysAndEndedIDs(t *testing.T) {
 	e := start(t, keyHosts())
@@ -565,16 +565,16 @@ func TestTheLibrarysIssuerSendsItsKeysAndEndedIDs(t *testing.T) {
 	unused, _ := k.sign(t, time.Hour)
 	later, laterID := k.sign(t, time.Hour)
 	_, port, _ := net.SplitHostPort(e.addr)
-	t.Setenv(publicclaim.EnvEndpointHost, nodesHost)
-	t.Setenv(publicclaim.EnvEndpointPort, port)
-	iss := &publicclaim.Issuer{PublicKeys: []ed25519.PublicKey{k.pub}, Ended: func(context.Context) ([]publicclaim.Ended, error) {
-		return []publicclaim.Ended{{ID: usedID, Until: time.Now().Add(time.Hour)}}, nil
+	t.Setenv(publicingress.EnvEndpointHost, nodesHost)
+	t.Setenv(publicingress.EnvEndpointPort, port)
+	iss := &publicingress.Issuer{PublicKeys: []ed25519.PublicKey{k.pub}, Ended: func(context.Context) ([]publicingress.Ended, error) {
+		return []publicingress.Ended{{ID: usedID, Until: time.Now().Add(time.Hour)}}, nil
 	}}
 	cert := e.cert(t, "nodes-control", nodesHost)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- publicclaim.ServeIngress(ctx, publicclaim.Options{Prefixes: []string{"/join", "/join/sh"}, Handler: echo("nodes-control"),
+		done <- publicingress.Serve(ctx, publicingress.Options{Prefixes: []string{"/join", "/join/sh"}, Handler: echo("nodes-control"),
 			Workload: certOf{&cert}, Address: e.addr, Roots: e.publicCA.Pool(), Issuer: iss})
 	}()
 	t.Cleanup(func() {
