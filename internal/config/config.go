@@ -165,6 +165,9 @@ type Config struct {
 	// StateDir is the persistent state directory in standalone mode
 	// (QITS_PUBLIC_STATE_DIR or --state-dir, default /var/lib/public-ingress).
 	StateDir string
+	// ConfigDir is the root-owned configuration directory in standalone mode
+	// (QITS_PUBLIC_CONFIG_DIR or --config-dir, default /etc/public-ingress).
+	ConfigDir string
 	// AnchorsFile is the CA-only PEM trust anchor bundle in standalone mode
 	// (<StateDir>/trust-anchors.pem).
 	AnchorsFile string
@@ -172,6 +175,22 @@ type Config struct {
 	// standalone mode (<StateDir>/mgmt-host.{crt,key}).
 	MgmtCertFile string
 	MgmtKeyFile  string
+	// MgmtClientCAFile is the pinned CA certificate for management clients
+	// (<ConfigDir>/mgmt-client-ca.pem).
+	MgmtClientCAFile string
+	// ReleaseSigningKeyFile holds the Ed25519 public key(s) for signed binary
+	// updates (<ConfigDir>/release-signing.pub).
+	ReleaseSigningKeyFile string
+	// EnrollSecretFile holds the hashed enrollment secret and expiry until
+	// enrollment is confirmed (<StateDir>/enroll.secret).
+	EnrollSecretFile string
+	// UpdatesDir holds staged signed binaries for the root updater
+	// (<StateDir>/updates).
+	UpdatesDir string
+	// HealthSockFile is the local Unix domain socket serving /q/health/live in
+	// standalone mode (QITS_PUBLIC_HEALTH_SOCK or --health-sock, default
+	// <StateDir>/health.sock), reachable by the updater across PrivateNetwork=yes.
+	HealthSockFile string
 }
 
 // The defaults of the certificate files, as `tls: wildcard` names them.
@@ -179,6 +198,7 @@ const (
 	DefaultCertFile       = "/run/secrets/qits-tls.crt"
 	DefaultKeyFile        = "/run/secrets/qits-tls.key"
 	DefaultStateDir       = "/var/lib/public-ingress"
+	DefaultConfigDir      = "/etc/public-ingress"
 	DefaultStandaloneAddr = "127.0.0.1:8080"
 )
 
@@ -186,6 +206,8 @@ const (
 type Options struct {
 	Standalone bool
 	StateDir   string
+	ConfigDir  string
+	HealthSock string
 }
 
 // DefaultMaxClientValidity is a workload certificate's window (P1D, with
@@ -223,7 +245,16 @@ func LoadWithOptions(opts Options) (Config, error) {
 		if stateDir == "" {
 			stateDir = get("QITS_PUBLIC_STATE_DIR", DefaultStateDir)
 		}
+		configDir := strings.TrimSpace(opts.ConfigDir)
+		if configDir == "" {
+			configDir = get("QITS_PUBLIC_CONFIG_DIR", DefaultConfigDir)
+		}
+		healthSock := strings.TrimSpace(opts.HealthSock)
+		if healthSock == "" {
+			healthSock = get("QITS_PUBLIC_HEALTH_SOCK", filepath.Join(stateDir, "health.sock"))
+		}
 		c.StateDir = stateDir
+		c.ConfigDir = configDir
 		c.Addr = get("QITS_HTTP_ADDR", DefaultStandaloneAddr)
 		c.PublicAddr = get("QITS_PUBLIC_ADDR", ":8443")
 		c.SecondAddr = get("QITS_PUBLIC_SECOND_ADDR", ":8444")
@@ -232,6 +263,11 @@ func LoadWithOptions(opts Options) (Config, error) {
 		c.AnchorsFile = filepath.Join(stateDir, "trust-anchors.pem")
 		c.MgmtCertFile = filepath.Join(stateDir, "mgmt-host.crt")
 		c.MgmtKeyFile = filepath.Join(stateDir, "mgmt-host.key")
+		c.MgmtClientCAFile = filepath.Join(configDir, "mgmt-client-ca.pem")
+		c.ReleaseSigningKeyFile = filepath.Join(configDir, "release-signing.pub")
+		c.EnrollSecretFile = filepath.Join(stateDir, "enroll.secret")
+		c.UpdatesDir = filepath.Join(stateDir, "updates")
+		c.HealthSockFile = healthSock
 	} else {
 		c = Config{
 			Addr:       get("QITS_HTTP_ADDR", ":8080"),

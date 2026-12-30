@@ -36,6 +36,12 @@ const statusTimeout = 5 * time.Second
 // StatusUnread ends a session whose client did not read its status in time.
 const StatusUnread = "status-unread"
 
+// StatusSnapshot returns the current routing and grant status snapshot,
+// identical to the payload answered for `op: status` over public-ingress/1.
+func (s *Server) StatusSnapshot() Status {
+	return s.status()
+}
+
 // status is the state now: one entry for each path a live or remembered
 // certificate states (package grants) and each routed path, once per host,
 // path and principal.

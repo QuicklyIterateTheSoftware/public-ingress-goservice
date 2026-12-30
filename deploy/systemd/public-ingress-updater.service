@@ -1,0 +1,13 @@
+[Unit]
+Description=Apply signed QITS Public Ingress update
+Documentation=https://qits.wohlben.eu/
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+PrivateNetwork=yes
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ExecStart=/usr/local/bin/public-ingress apply-update

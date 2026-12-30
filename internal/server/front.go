@@ -56,6 +56,27 @@ type Front struct {
 	// Register takes a registration connection, its handshake done, and
 	// returns when the session ends.
 	Register func(*tls.Conn)
+	// MgmtALPN is the standalone management protocol, public-ingress-mgmt/1.
+	// Enabled only on listeners started with ServeWithMgmt (port 8443).
+	MgmtALPN string
+	// Mgmt takes an authenticated management connection, its handshake done,
+	// and returns when the session ends.
+	Mgmt func(*tls.Conn)
+	// MgmtCerts is the machine-local server certificate (mgmt-host.{crt,key})
+	// presented for MgmtALPN handshakes.
+	MgmtCerts certsource.CertSource
+	// MgmtAnchors is the static CA pool for management client certificates.
+	MgmtAnchors *x509.CertPool
+	// MgmtAnchorPool, when non-nil, returns the current management client CA
+	// pool (loaded from /etc/public-ingress/mgmt-client-ca.pem).
+	MgmtAnchorPool func() *x509.CertPool
+	// MgmtPrincipal is the sole application principal allowed to connect over
+	// MgmtALPN (default application:qits-deployments-goservice).
+	MgmtPrincipal string
+	// MaxMgmtConns caps concurrent management handshakes and active management
+	// connections in a dedicated reserved pool (default 4), isolated from
+	// public connection and handshake limits.
+	MaxMgmtConns int
 	// MaxClientValidity is the longest validity window (NotAfter minus
 	// NotBefore) a registering client certificate may have: the workload
 	// certificate's lifetime plus a margin. A longer certificate under an
@@ -128,6 +149,7 @@ type Front struct {
 	lns         []net.Listener // one for each Serve
 	closing     bool
 	registering chan struct{}
+	mgmtPool    chan struct{}
 	pending     *list.List
 	silent      *list.List            // handshakes before their whole ClientHello
 	handshaking *list.List            // public handshakes after it
@@ -573,7 +595,27 @@ func (c *trackedConn) track(fn func()) bool {
 
 // errBusy ends a registration whose certificate found no verification slot
 // within SlotWait. It is no failure of the client's.
-var errBusy = errors.New("no verification slot within the wait")
+var (
+	errBusy     = errors.New("no verification slot within the wait")
+	errMgmtBusy = errors.New("management connection slots full")
+)
+
+// DefaultMaxMgmtConns is the default reserved concurrency cap for
+// public-ingress-mgmt/1 connections.
+const DefaultMaxMgmtConns = 4
+
+func (f *Front) mgmtSlots() chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mgmtPool == nil {
+		n := f.MaxMgmtConns
+		if n <= 0 {
+			n = DefaultMaxMgmtConns
+		}
+		f.mgmtPool = make(chan struct{}, n)
+	}
+	return f.mgmtPool
+}
 
 func (f *Front) slots() chan struct{} {
 	f.mu.Lock()
@@ -615,6 +657,8 @@ type registration struct {
 	reserved  bool            // it holds a place of its source's reserve
 	wrongName bool            // its server name is none of Hosts
 	shed      bool            // closed to make room for a newer one
+	mgmt      bool            // the client asked for the management protocol
+	mgmtSlot  bool            // holds a slot in f.mgmtSlots()
 }
 
 // await puts r among the registrations waiting for a certificate. Past
@@ -1165,8 +1209,22 @@ func (f *Front) settle(r *registration) {
 // TLSConfig is the listener's TLS configuration for one connection, chosen by
 // the protocols the client offers.
 func (f *Front) TLSConfig(r *registration) *tls.Config {
+	return f.tlsConfig(r, false)
+}
+
+func (f *Front) tlsConfig(r *registration, allowMgmt bool) *tls.Config {
 	public := PublicTLS(f.Certs)
 	certTimeout := orDefault(f.CertTimeout, 3*time.Second)
+	var mgmtTLS *tls.Config
+	if allowMgmt && f.MgmtALPN != "" && f.Mgmt != nil && f.MgmtCerts != nil {
+		mgmtTLS = &tls.Config{
+			MinVersion:            tls.VersionTLS13,
+			NextProtos:            []string{f.MgmtALPN},
+			ClientAuth:            tls.RequireAnyClientCert,
+			GetCertificate:        f.MgmtCerts.GetCertificate,
+			VerifyPeerCertificate: f.verifyMgmt,
+		}
+	}
 	register := &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		NextProtos: []string{f.RegisterALPN},
@@ -1217,6 +1275,21 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			// The whole ClientHello is in: the rest of the client's flight
 			// gets its own byte limit.
 			r.limit.allow(MaxClientFlight)
+			// Check management ALPN before f.host(hello.ServerName) so
+			// management connections succeed on day 0 (before tls.{crt,key}
+			// exists) and when dialed by IP or any SNI.
+			if mgmtTLS != nil && slices.Contains(hello.SupportedProtos, f.MgmtALPN) {
+				r.mgmt = true
+				f.leave(r)
+				select {
+				case f.mgmtSlots() <- struct{}{}:
+					r.mgmtSlot = true
+				default:
+					return nil, errMgmtBusy
+				}
+				_ = r.raw.SetDeadline(time.Now().Add(orDefault(f.HandshakeTimeout, 10*time.Second)))
+				return mgmtTLS, nil
+			}
 			host, name, ok := f.host(hello.ServerName)
 			registers := slices.Contains(hello.SupportedProtos, f.RegisterALPN)
 			if !ok || registers && name != host {
@@ -1256,6 +1329,55 @@ func (f *Front) anchors() *x509.CertPool {
 		return f.AnchorPool()
 	}
 	return f.Anchors
+}
+
+func (f *Front) mgmtAnchors() *x509.CertPool {
+	if f.MgmtAnchorPool != nil {
+		return f.MgmtAnchorPool()
+	}
+	return f.MgmtAnchors
+}
+
+func (f *Front) mgmtPrincipal() string {
+	if f.MgmtPrincipal != "" {
+		return f.MgmtPrincipal
+	}
+	return "application:qits-deployments-goservice"
+}
+
+// verifyMgmt checks a management client certificate: it must chain directly to
+// the pinned management client CA, have ExtKeyUsageClientAuth, validity within
+// MaxClientValidity, and carry the configured management principal.
+func (f *Front) verifyMgmt(raw [][]byte, _ [][]*x509.Certificate) error {
+	if len(raw) == 0 {
+		return errors.New("no management client certificate")
+	}
+	leaf, err := x509.ParseCertificate(raw[0])
+	if err != nil {
+		return fmt.Errorf("the management client certificate does not parse: %w", err)
+	}
+	if f.MaxClientValidity <= 0 {
+		return errors.New("no limit on the client certificate's validity is set")
+	}
+	if window := leaf.NotAfter.Sub(leaf.NotBefore); window > f.MaxClientValidity {
+		return fmt.Errorf("the management client certificate is valid for %s, longer than allowed (%s)", window, f.MaxClientValidity)
+	}
+	anchors := f.mgmtAnchors()
+	if anchors == nil {
+		return errors.New("no management client CA configured")
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: anchors, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		return fmt.Errorf("the management client certificate is not signed by the management CA: %w", err)
+	}
+	principal, err := register.Principal(leaf)
+	if err != nil {
+		return err
+	}
+	want := f.mgmtPrincipal()
+	if principal != want {
+		return fmt.Errorf("principal %q is not authorized for management (want %q)", principal, want)
+	}
+	return nil
 }
 
 // host is the served host of a server name, and the name (HostFunc).
@@ -1308,6 +1430,16 @@ func (f *Front) verifyWorkload(raw [][]byte) error {
 // run once for each listener, each with a srv of its own, which must not be
 // served elsewhere; the Shutdown of every srv ends the public side.
 func (f *Front) Serve(ln net.Listener, srv *http.Server) error {
+	return f.serve(ln, srv, false)
+}
+
+// ServeWithMgmt is like Serve, and also accepts standalone management
+// connections (MgmtALPN) on this listener (port 8443).
+func (f *Front) ServeWithMgmt(ln net.Listener, srv *http.Server) error {
+	return f.serve(ln, srv, true)
+}
+
+func (f *Front) serve(ln net.Listener, srv *http.Server, allowMgmt bool) error {
 	public := newChanListener(ln.Addr())
 	f.mu.Lock()
 	if f.closing {
@@ -1336,7 +1468,7 @@ func (f *Front) Serve(ln net.Listener, srv *http.Server) error {
 			}
 			return err
 		}
-		go f.handle(raw, public)
+		go f.handle(raw, public, allowMgmt)
 	}
 }
 
@@ -1359,7 +1491,7 @@ func (f *Front) log() *slog.Logger {
 	return slog.Default()
 }
 
-func (f *Front) handle(accepted net.Conn, public *chanListener) {
+func (f *Front) handle(accepted net.Conn, public *chanListener, allowMgmt bool) {
 	raw := &trackedConn{Conn: accepted}
 	addr := raw.RemoteAddr().String()
 	if host, _, err := net.SplitHostPort(addr); err == nil {
@@ -1374,8 +1506,13 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 	_ = raw.SetDeadline(time.Now().Add(min(orDefault(f.FirstByteTimeout, 2*time.Second), time.Until(end))))
 	limit := &handshakeConn{Conn: raw, left: MaxClientHello, onFirst: func() { _ = raw.SetDeadline(end) }}
 	r := &registration{raw: raw, limit: limit, keys: f.sourceKeys(addr)}
+	defer func() {
+		if r.mgmtSlot {
+			<-f.mgmtSlots()
+		}
+	}()
 	f.enter(r)
-	tc := tls.Server(limit, f.TLSConfig(r))
+	tc := tls.Server(limit, f.tlsConfig(r, allowMgmt))
 	err := tc.HandshakeContext(context.Background())
 	f.leave(r)
 	f.settle(r)
@@ -1385,6 +1522,10 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 		shed := r.shed
 		f.mu.Unlock()
 		switch {
+		case r.mgmt:
+			f.log().Info("a management handshake failed", "event", "refused",
+				"reason", "mgmt-handshake", "remote", addr, "error", err)
+			return
 		case limit.tooLarge():
 			f.Stats.HandshakeTooLarge()
 			f.warn("too-large", "a TLS client sent more than a handshake needs; closed", "event", "refused",
@@ -1430,6 +1571,11 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 	}
 	_ = raw.SetDeadline(time.Time{})
 	limit.allow(-1)
+	if allowMgmt && f.MgmtALPN != "" && tc.ConnectionState().NegotiatedProtocol == f.MgmtALPN {
+		f.Mgmt(tc)
+		_ = tc.Close()
+		return
+	}
 	if tc.ConnectionState().NegotiatedProtocol == f.RegisterALPN {
 		f.Register(tc)
 		_ = tc.Close()

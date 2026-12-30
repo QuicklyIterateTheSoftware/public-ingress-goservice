@@ -8,8 +8,11 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -172,6 +175,35 @@ func Listen(addrs ...string) ([]net.Listener, error) {
 		lns = append(lns, ln)
 	}
 	return lns, nil
+}
+
+// ListenUnixHealth opens a local Unix domain socket at sockPath with mode 0600
+// for serving /q/health/live to the privilege-separated root updater across
+// PrivateNetwork=yes. Any stale socket file at sockPath is removed first.
+func ListenUnixHealth(sockPath string) (net.Listener, error) {
+	if fi, err := os.Lstat(sockPath); err == nil {
+		if fi.IsDir() {
+			return nil, fmt.Errorf("health socket path %s is a directory", sockPath)
+		}
+		if err := os.Remove(sockPath); err != nil {
+			return nil, fmt.Errorf("remove stale health socket %s: %w", sockPath, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat health socket %s: %w", sockPath, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create health socket parent dir: %w", err)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("listen unix %s: %w", sockPath, err)
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, fmt.Errorf("chmod health socket %s: %w", sockPath, err)
+	}
+	return ln, nil
 }
 
 // Shutdown shuts srvs down at once, so that all have the whole of ctx for

@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for staged QITS Public Ingress updates
+Documentation=https://qits.wohlben.eu/
+
+[Path]
+PathExists=/var/lib/public-ingress/updates/trigger
+
+[Install]
+WantedBy=multi-user.target

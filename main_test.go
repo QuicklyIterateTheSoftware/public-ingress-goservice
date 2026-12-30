@@ -29,8 +29,8 @@ func TestParseServeFlags(t *testing.T) {
 	if err != nil || !showVer {
 		t.Fatalf("-V: (%v, %v)", showVer, err)
 	}
-	opts, showVer, err = parseServeFlags([]string{"--standalone", "--state-dir", "/tmp/state"})
-	if err != nil || showVer || !opts.Standalone || opts.StateDir != "/tmp/state" {
+	opts, showVer, err = parseServeFlags([]string{"--standalone", "--state-dir", "/tmp/state", "--config-dir", "/tmp/cfg", "--health-sock", "/tmp/health.sock"})
+	if err != nil || showVer || !opts.Standalone || opts.StateDir != "/tmp/state" || opts.ConfigDir != "/tmp/cfg" || opts.HealthSock != "/tmp/health.sock" {
 		t.Fatalf("--standalone: (%+v, %v, %v)", opts, showVer, err)
 	}
 	if _, _, err := parseServeFlags([]string{"extra"}); err == nil {
@@ -218,6 +218,54 @@ func TestSystemdUnitsHardening(t *testing.T) {
 	} {
 		if !strings.Contains(string(svc), want) {
 			t.Errorf("public-ingress.service missing %q", want)
+		}
+	}
+
+	updPath, err := os.ReadFile(filepath.Join("deploy", "systemd", "public-ingress-updater.path"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(updPath), "PathExists=/var/lib/public-ingress/updates/trigger") {
+		t.Errorf("public-ingress-updater.path missing PathExists trigger")
+	}
+
+	updSvc, err := os.ReadFile(filepath.Join("deploy", "systemd", "public-ingress-updater.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Type=oneshot",
+		"User=root",
+		"PrivateNetwork=yes",
+		"ProtectHome=yes",
+		"PrivateTmp=yes",
+		"NoNewPrivileges=yes",
+		"ExecStart=/usr/local/bin/public-ingress apply-update",
+	} {
+		if !strings.Contains(string(updSvc), want) {
+			t.Errorf("public-ingress-updater.service missing %q", want)
+		}
+	}
+}
+
+func TestInstallScriptNoPublicArtifacts(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("deploy", "install", "public-endpoint-install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	if strings.Contains(script, "qits-artifacts") || strings.Contains(script, "artifacts.public.") {
+		t.Fatal("install script must not reference public qits-artifacts")
+	}
+	for _, want := range []string{
+		"QITS_PUBLIC_ENDPOINT_TOKEN",
+		"QITS_PUBLIC_ENDPOINT_FILES",
+		"QITS_PUBLIC_ENDPOINT_KEY",
+		"sha256sum -c -",
+		"install",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("public-endpoint-install.sh missing %q", want)
 		}
 	}
 }

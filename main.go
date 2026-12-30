@@ -40,13 +40,16 @@ import (
 	"qits.wohlben.eu/public-ingress-goservice/internal/fair"
 	"qits.wohlben.eu/public-ingress-goservice/internal/grants"
 	"qits.wohlben.eu/public-ingress-goservice/internal/hosts"
+	"qits.wohlben.eu/public-ingress-goservice/internal/install"
 	"qits.wohlben.eu/public-ingress-goservice/internal/keys"
 	"qits.wohlben.eu/public-ingress-goservice/internal/memlimit"
+	"qits.wohlben.eu/public-ingress-goservice/internal/mgmt"
 	"qits.wohlben.eu/public-ingress-goservice/internal/proxy"
 	"qits.wohlben.eu/public-ingress-goservice/internal/register"
 	"qits.wohlben.eu/public-ingress-goservice/internal/routing"
 	"qits.wohlben.eu/public-ingress-goservice/internal/server"
 	"qits.wohlben.eu/public-ingress-goservice/internal/stats"
+	"qits.wohlben.eu/public-ingress-goservice/internal/updater"
 	"qits.wohlben.eu/qits-integrations-golib/health"
 )
 
@@ -58,12 +61,27 @@ func main() {
 	slog.SetDefault(log)
 
 	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "lock-egress" {
-		if err := runLockEgress(args[1:], log, egress.InstallForUID); err != nil {
-			log.Error("lock-egress failed", "error", err)
-			os.Exit(1)
+	if len(args) > 0 {
+		switch args[0] {
+		case "lock-egress":
+			if err := runLockEgress(args[1:], log, egress.InstallForUID); err != nil {
+				log.Error("lock-egress failed", "error", err)
+				os.Exit(1)
+			}
+			return
+		case "apply-update":
+			if err := runApplyUpdate(args[1:], log); err != nil {
+				log.Error("apply-update failed", "error", err)
+				os.Exit(1)
+			}
+			return
+		case "install":
+			if err := runInstall(args[1:], log, os.Stdout); err != nil {
+				log.Error("install failed", "error", err)
+				os.Exit(1)
+			}
+			return
 		}
-		return
 	}
 
 	opts, showVersion, err := parseServeFlags(args)
@@ -106,6 +124,8 @@ func parseServeFlags(args []string) (opts config.Options, showVersion bool, err 
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&opts.Standalone, "standalone", false, "run in standalone systemd mode")
 	fs.StringVar(&opts.StateDir, "state-dir", "", "persistent state directory in standalone mode")
+	fs.StringVar(&opts.ConfigDir, "config-dir", "", "root-owned config directory in standalone mode")
+	fs.StringVar(&opts.HealthSock, "health-sock", "", "local Unix domain socket path for /q/health/live in standalone mode")
 	var vLong, vShort bool
 	fs.BoolVar(&vLong, "version", false, "print version and exit")
 	fs.BoolVar(&vShort, "V", false, "print version and exit")
@@ -116,6 +136,105 @@ func parseServeFlags(args []string) (opts config.Options, showVersion bool, err 
 		return opts, false, fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
 	return opts, vLong || vShort, nil
+}
+
+func runApplyUpdate(args []string, log *slog.Logger) error {
+	fs := flag.NewFlagSet("apply-update", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var cfg updater.Config
+	fs.StringVar(&cfg.UpdatesDir, "updates-dir", updater.DefaultUpdatesDir, "staged updates directory")
+	fs.StringVar(&cfg.SigningKeyFile, "signing-key-file", updater.DefaultSigningKeyFile, "release signing public key file")
+	fs.StringVar(&cfg.TargetBinary, "target", updater.DefaultTargetBinary, "installed binary path")
+	fs.StringVar(&cfg.StagingDir, "staging-dir", "", "root-owned 0700 staging dir on target filesystem")
+	fs.StringVar(&cfg.ServiceName, "service", updater.DefaultServiceName, "systemd service name")
+	fs.StringVar(&cfg.HealthSock, "health-sock", updater.DefaultHealthSock, "local Unix domain socket for /q/health/live")
+	fs.DurationVar(&cfg.HealthTimeout, "health-timeout", updater.DefaultHealthTimeout, "liveness wait timeout after restart")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	cfg.Log = log
+	return updater.Apply(context.Background(), cfg)
+}
+
+func runInstall(args []string, log *slog.Logger, out io.Writer) error {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var (
+		cfg            install.Config
+		mgmtCAFile     string
+		mgmtCAPEM      string
+		signingKey     string
+		signingKeyFile string
+		sigFile        string
+	)
+	fs.StringVar(&mgmtCAFile, "mgmt-ca", "", "path to management client CA PEM")
+	fs.StringVar(&mgmtCAPEM, "mgmt-ca-pem", "", "management client CA PEM content")
+	fs.StringVar(&cfg.MgmtCASHA256, "ca-sha256", "", "expected SHA-256 of management client CA PEM")
+	fs.StringVar(&signingKey, "signing-key", "", "Ed25519 release-signing public key")
+	fs.StringVar(&signingKeyFile, "signing-key-file", "", "path to Ed25519 release-signing public key(s)")
+	fs.StringVar(&sigFile, "sig", "", "path to base64 Ed25519 signature of this binary")
+	fs.StringVar(&cfg.Version, "version", "", "expected release version when --sig is provided")
+	fs.StringVar(&cfg.StateDir, "state-dir", config.DefaultStateDir, "persistent state directory")
+	fs.StringVar(&cfg.ConfigDir, "config-dir", config.DefaultConfigDir, "root-owned configuration directory")
+	fs.StringVar(&cfg.TargetBinary, "target", install.DefaultTargetBinary, "installed binary path")
+	fs.StringVar(&cfg.SystemdDir, "systemd-dir", install.DefaultSystemdDir, "systemd unit directory")
+	fs.StringVar(&cfg.User, "user", install.DefaultUser, "unprivileged service user")
+	fs.DurationVar(&cfg.EnrollTTL, "enroll-ttl", mgmt.DefaultEnrollTTL, "enrollment secret lifetime")
+	fs.BoolVar(&cfg.NoSystemd, "no-systemd", false, "skip systemctl daemon-reload and enable --now")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+
+	if mgmtCAFile != "" && mgmtCAPEM != "" {
+		return errors.New("specify only one of --mgmt-ca or --mgmt-ca-pem")
+	}
+	if mgmtCAFile != "" {
+		raw, err := os.ReadFile(mgmtCAFile)
+		if err != nil {
+			return fmt.Errorf("read --mgmt-ca: %w", err)
+		}
+		cfg.MgmtCAPEM = raw
+	} else if mgmtCAPEM != "" {
+		cfg.MgmtCAPEM = []byte(mgmtCAPEM)
+	}
+
+	if signingKey != "" && signingKeyFile != "" {
+		return errors.New("specify only one of --signing-key or --signing-key-file")
+	}
+	if signingKeyFile != "" {
+		raw, err := os.ReadFile(signingKeyFile)
+		if err != nil {
+			return fmt.Errorf("read --signing-key-file: %w", err)
+		}
+		cfg.SigningKeysRaw = raw
+	} else if signingKey != "" {
+		cfg.SigningKeysRaw = []byte(signingKey + "\n")
+	}
+
+	if sigFile != "" {
+		raw, err := os.ReadFile(sigFile)
+		if err != nil {
+			return fmt.Errorf("read --sig: %w", err)
+		}
+		cfg.SignatureB64 = strings.TrimSpace(string(raw))
+	}
+
+	// Enrollment token is read exclusively from the environment, never CLI flags.
+	cfg.EnrollToken = os.Getenv("QITS_PUBLIC_ENDPOINT_TOKEN")
+	cfg.Log = log
+
+	res, err := install.Run(cfg)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(out, res.CertFingerprint)
+	return nil
 }
 
 func runLockEgress(args []string, log *slog.Logger, install func(uint32) error) error {
@@ -171,10 +290,12 @@ func resolveLockEgressUID(userName, uidStr string) (uint32, error) {
 }
 
 type runtimeSources struct {
-	certs       *certsource.FileSource
-	mgmtCerts   *certsource.FileSource
-	anchorFiles *certsource.AnchorFileSource
-	anchorPool  func() *x509.CertPool
+	certs          *certsource.FileSource
+	mgmtCerts      *certsource.FileSource
+	anchorFiles    *certsource.AnchorFileSource
+	anchorPool     func() *x509.CertPool
+	mgmtAnchors    *certsource.AnchorFileSource
+	mgmtAnchorPool func() *x509.CertPool
 }
 
 // loadRuntimeSources initializes certificate and trust anchor sources.
@@ -219,6 +340,17 @@ func loadRuntimeSources(ctx context.Context, cfg config.Config, log *slog.Logger
 		go anchors.Run(ctx.Done())
 		rs.anchorFiles = anchors
 		rs.anchorPool = anchors.Pool
+	}
+	if cfg.MgmtClientCAFile != "" {
+		mgmtCA := certsource.NewAnchorFileSource(cfg.MgmtClientCAFile)
+		mgmtCA.Interval, mgmtCA.Log = cfg.CertInterval, log
+		if _, err := mgmtCA.Load(); err != nil {
+			log.Warn("no management client CA yet; public-ingress-mgmt/1 fails closed until mgmt-client-ca.pem appears",
+				"file", cfg.MgmtClientCAFile, "error", err)
+		}
+		go mgmtCA.Run(ctx.Done())
+		rs.mgmtAnchors = mgmtCA
+		rs.mgmtAnchorPool = mgmtCA.Pool
 	}
 	return rs, nil
 }
@@ -323,6 +455,17 @@ func run(log *slog.Logger, opts config.Options) error {
 		},
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
+	var unixHealth *http.Server
+	var unixHealthLn net.Listener
+	if cfg.Standalone && cfg.HealthSockFile != "" {
+		unixHealthLn, err = server.ListenUnixHealth(cfg.HealthSockFile)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = os.Remove(cfg.HealthSockFile) }()
+		unixHealth = &http.Server{Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
+	}
+
 	// Two listeners, one for each public port. Everything behind them is
 	// shared: the handler, the front and so every limit.
 	public := server.Public(cfg.PublicAddr, server.OnlyHosts(served.Resolve, cfg.PublicPort, counts, handler), certs)
@@ -344,17 +487,50 @@ func run(log *slog.Logger, opts config.Options) error {
 		MaxPendingPerSource:    cfg.MaxPendingPerSource,
 		Stats:                  counts, Log: log,
 	}
+	if cfg.Standalone {
+		mgmtSrv := &mgmt.Server{
+			Version:               version,
+			BinarySHA256:          mgmt.FileSHA256("/proc/self/exe"),
+			Started:               started,
+			Certs:                 sources.certs,
+			MgmtCerts:             sources.mgmtCerts,
+			Anchors:               sources.anchorFiles,
+			EnrollSecretFile:      cfg.EnrollSecretFile,
+			UpdatesDir:            cfg.UpdatesDir,
+			ReleaseSigningKeyFile: cfg.ReleaseSigningKeyFile,
+			EgressLocked:          func() bool { return egressWatch.Ready(context.Background()) == nil },
+			Status:                reg.StatusSnapshot,
+			Log:                   log,
+		}
+		front.MgmtALPN = mgmt.ALPN
+		front.Mgmt = mgmtSrv.ServeConn
+		front.MgmtCerts = sources.mgmtCerts
+		front.MgmtAnchorPool = sources.mgmtAnchorPool
+		front.MgmtPrincipal = cfg.StatusPrincipal
+		front.MaxMgmtConns = server.DefaultMaxMgmtConns
+	}
 
 	lns, err := openPublicListeners(cfg)
 	if err != nil {
+		if unixHealthLn != nil {
+			_ = unixHealthLn.Close()
+		}
 		return err
 	}
 
-	errs := make(chan error, 3)
+	errs := make(chan error, 4)
 	go func() { errs <- plain.ListenAndServe() }()
-	go func() { errs <- front.Serve(lns[0], public) }()
+	if unixHealth != nil {
+		go func() { errs <- unixHealth.Serve(unixHealthLn) }()
+	}
+	if cfg.Standalone {
+		go func() { errs <- front.ServeWithMgmt(lns[0], public) }()
+	} else {
+		go func() { errs <- front.Serve(lns[0], public) }()
+	}
 	go func() { errs <- front.Serve(lns[1], second) }()
 	log.Info("public-ingress listening", "standalone", cfg.Standalone, "plain", cfg.Addr,
+		"healthSock", cfg.HealthSockFile,
 		"public", lns[0].Addr().String(), "publicPort", cfg.PublicPort,
 		"second", lns[1].Addr().String(), "secondPort", cfg.SecondPort, "task", cfg.TaskID)
 	select {
@@ -375,6 +551,9 @@ func run(log *slog.Logger, opts config.Options) error {
 	err = server.Shutdown(drain, public, second)
 	reg.Close()
 	_ = plain.Shutdown(context.Background())
+	if unixHealth != nil {
+		_ = unixHealth.Shutdown(context.Background())
+	}
 	counts.Log(log, cfg.SummaryInterval)
 	return err
 }
