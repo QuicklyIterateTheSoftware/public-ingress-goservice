@@ -48,6 +48,9 @@ type Front struct {
 	Certs certsource.CertSource
 	// Anchors are the platform's trust anchors, and only those.
 	Anchors *x509.CertPool
+	// AnchorPool, when non-nil, returns the current trust anchors (for live
+	// reload in standalone mode). When nil, Anchors is used.
+	AnchorPool func() *x509.CertPool
 	// RegisterALPN is the registration protocol, public-ingress/1.
 	RegisterALPN string
 	// Register takes a registration connection, its handshake done, and
@@ -1246,6 +1249,15 @@ const afterCheck = time.Second
 
 var unrecognizedName = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70}
 
+// anchors returns the active trust anchor pool (dynamic AnchorPool when set,
+// else static Anchors).
+func (f *Front) anchors() *x509.CertPool {
+	if f.AnchorPool != nil {
+		return f.AnchorPool()
+	}
+	return f.Anchors
+}
+
 // host is the served host of a server name, and the name (HostFunc).
 func (f *Front) host(serverName string) (host, name string, ok bool) {
 	if f.Hosts == nil {
@@ -1277,10 +1289,11 @@ func (f *Front) verifyWorkload(raw [][]byte) error {
 	if window := leaf.NotAfter.Sub(leaf.NotBefore); window > f.MaxClientValidity {
 		return fmt.Errorf("the client certificate is valid for %s, longer than a workload certificate (%s)", window, f.MaxClientValidity)
 	}
-	if f.Anchors == nil {
+	anchors := f.anchors()
+	if anchors == nil {
 		return errors.New("no anchors")
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{Roots: f.Anchors, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: anchors, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		return fmt.Errorf("the client certificate is not signed by an anchor itself: %w", err)
 	}
 	// Only an application holds a claim: any other principal ends here,

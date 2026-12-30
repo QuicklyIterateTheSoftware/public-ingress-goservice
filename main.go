@@ -11,18 +11,26 @@
 //
 // public-ingress is on no network a private service is on, and it opens no
 // connection of its own (qits-3523): its certificate and the trust anchors
-// come from the deployer at deploy time, what each service may publish from
-// the certificate the service shows, and its logs go to standard output.
+// come from the deployer at deploy time (or from /var/lib/public-ingress in
+// standalone systemd mode), what each service may publish from the certificate
+// the service shows, and its logs go to standard output.
 package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"os/user"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -42,29 +50,185 @@ import (
 	"qits.wohlben.eu/qits-integrations-golib/health"
 )
 
+// version is stamped at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", Publisher)
 	slog.SetDefault(log)
-	if st, err := egress.Self(); err != nil || os.Geteuid() == 0 || st.HasNetAdmin() {
-		// The first stage: lock the egress, give up every capability, start
-		// again. It returns only on failure.
-		if err == nil {
-			err = lockEgress(log)
+
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "lock-egress" {
+		if err := runLockEgress(args[1:], log, egress.InstallForUID); err != nil {
+			log.Error("lock-egress failed", "error", err)
+			os.Exit(1)
 		}
-		log.Error("public-ingress refuses to start: it could not lock its outbound connections", "error", err)
-		os.Exit(1)
+		return
 	}
-	if err := run(log); err != nil {
+
+	opts, showVersion, err := parseServeFlags(args)
+	if err != nil {
+		log.Error("invalid arguments", "error", err)
+		os.Exit(2)
+	}
+	if showVersion {
+		fmt.Println(version)
+		return
+	}
+
+	// Standalone mode relies on systemd ExecStartPre=+ lock-egress and starts
+	// directly as an unprivileged user with zero capabilities. Container mode
+	// runs the two-stage NET_ADMIN self-lock below.
+	if !opts.Standalone && !isStandaloneEnv() {
+		if st, err := egress.Self(); err != nil || os.Geteuid() == 0 || st.HasNetAdmin() {
+			// The first stage: lock the egress, give up every capability, start
+			// again. It returns only on failure.
+			if err == nil {
+				err = lockEgress(log)
+			}
+			log.Error("public-ingress refuses to start: it could not lock its outbound connections", "error", err)
+			os.Exit(1)
+		}
+	}
+	if err := run(log, opts); err != nil {
 		log.Error("public-ingress stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger) error {
+func isStandaloneEnv() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("QITS_PUBLIC_STANDALONE")))
+	return v == "true" || v == "1"
+}
+
+func parseServeFlags(args []string) (opts config.Options, showVersion bool, err error) {
+	fs := flag.NewFlagSet("public-ingress", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&opts.Standalone, "standalone", false, "run in standalone systemd mode")
+	fs.StringVar(&opts.StateDir, "state-dir", "", "persistent state directory in standalone mode")
+	var vLong, vShort bool
+	fs.BoolVar(&vLong, "version", false, "print version and exit")
+	fs.BoolVar(&vShort, "V", false, "print version and exit")
+	if err := fs.Parse(args); err != nil {
+		return opts, false, err
+	}
+	if fs.NArg() > 0 {
+		return opts, false, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	return opts, vLong || vShort, nil
+}
+
+func runLockEgress(args []string, log *slog.Logger, install func(uint32) error) error {
+	fs := flag.NewFlagSet("lock-egress", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var userName, uidStr string
+	fs.StringVar(&userName, "user", "", "username whose outbound traffic to lock")
+	fs.StringVar(&uidStr, "uid", "", "numeric UID whose outbound traffic to lock")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	uid, err := resolveLockEgressUID(userName, uidStr)
+	if err != nil {
+		return err
+	}
+	if err := install(uid); err != nil {
+		return err
+	}
+	log.Info("installed per-UID egress rules", "event", "egress-rules", "uid", uid, "table", "inet "+egress.Table)
+	return nil
+}
+
+func resolveLockEgressUID(userName, uidStr string) (uint32, error) {
+	userName = strings.TrimSpace(userName)
+	uidStr = strings.TrimSpace(uidStr)
+	if (userName == "") == (uidStr == "") {
+		return 0, errors.New("lock-egress requires exactly one of --user or --uid")
+	}
+	var uid64 uint64
+	var err error
+	if userName != "" {
+		u, err := user.Lookup(userName)
+		if err != nil {
+			return 0, fmt.Errorf("look up user %q: %w", userName, err)
+		}
+		uid64, err = strconv.ParseUint(u.Uid, 10, 32)
+		if err != nil {
+			return 0, fmt.Errorf("parse UID %q for user %q: %w", u.Uid, userName, err)
+		}
+	} else {
+		uid64, err = strconv.ParseUint(uidStr, 10, 32)
+		if err != nil {
+			return 0, fmt.Errorf("invalid --uid %q: %w", uidStr, err)
+		}
+	}
+	if uid64 == 0 {
+		return 0, egress.ErrRootUID
+	}
+	return uint32(uid64), nil
+}
+
+type runtimeSources struct {
+	certs       *certsource.FileSource
+	mgmtCerts   *certsource.FileSource
+	anchorFiles *certsource.AnchorFileSource
+	anchorPool  func() *x509.CertPool
+}
+
+// loadRuntimeSources initializes certificate and trust anchor sources.
+// In standalone mode:
+//   - mgmt-host.{crt,key} is required at startup (fails fast if missing/corrupt).
+//   - tls.{crt,key} and trust-anchors.pem are optional on day 0 (warn and
+//     continue; live-reloaded once written).
+//
+// In container mode:
+//   - tls.{crt,key} is optional at startup (warn and continue).
+//   - static cfg.Anchors is used.
+func loadRuntimeSources(ctx context.Context, cfg config.Config, log *slog.Logger) (*runtimeSources, error) {
+	certs := certsource.NewFileSource(cfg.CertFile, cfg.KeyFile)
+	certs.Interval, certs.Log = cfg.CertInterval, log
+	if _, err := certs.Load(); err != nil {
+		// Not fatal: the files may appear later. Readiness says so.
+		log.Warn("no public certificate yet", "error", err)
+	}
+	go certs.Run(ctx.Done())
+
+	rs := &runtimeSources{certs: certs}
+	if !cfg.Standalone {
+		return rs, nil
+	}
+
+	mgmt := certsource.NewFileSource(cfg.MgmtCertFile, cfg.MgmtKeyFile)
+	mgmt.Interval, mgmt.Log = cfg.CertInterval, log
+	if _, err := mgmt.Load(); err != nil {
+		return nil, fmt.Errorf("standalone mode requires management host keypair (%s, %s): %w",
+			cfg.MgmtCertFile, cfg.MgmtKeyFile, err)
+	}
+	go mgmt.Run(ctx.Done())
+	rs.mgmtCerts = mgmt
+
+	if cfg.Anchors == nil {
+		anchors := certsource.NewAnchorFileSource(cfg.AnchorsFile)
+		anchors.Interval, anchors.Log = cfg.CertInterval, log
+		if _, err := anchors.Load(); err != nil {
+			log.Warn("no trust anchors yet; workload verification fails closed until trust-anchors.pem appears",
+				"file", cfg.AnchorsFile, "error", err)
+		}
+		go anchors.Run(ctx.Done())
+		rs.anchorFiles = anchors
+		rs.anchorPool = anchors.Pool
+	}
+	return rs, nil
+}
+
+func run(log *slog.Logger, opts config.Options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// The second stage: no privilege left, and the lock holds, or no start.
+	// The second stage (and standalone runtime): no privilege left, and the
+	// lock holds, or no start.
 	if err := egress.SelfUnprivileged(); err != nil {
 		return fmt.Errorf("refusing to start: %w", err)
 	}
@@ -76,7 +240,7 @@ func run(log *slog.Logger) error {
 	log.Info("outbound connections are blocked and the process holds no privilege", "event", "egress-locked")
 	go egressWatch.Run(ctx)
 
-	cfg, err := config.Load()
+	cfg, err := config.LoadWithOptions(opts)
 	if err != nil {
 		return err
 	}
@@ -96,13 +260,11 @@ func run(log *slog.Logger) error {
 			"worstCaseBytes", cfg.Budget())
 	}
 
-	certs := certsource.NewFileSource(cfg.CertFile, cfg.KeyFile)
-	certs.Interval, certs.Log = cfg.CertInterval, log
-	if _, err := certs.Load(); err != nil {
-		// Not fatal: the files may appear later. Readiness says so.
-		log.Warn("no public certificate yet", "error", err)
+	sources, err := loadRuntimeSources(ctx, cfg, log)
+	if err != nil {
+		return err
 	}
-	go certs.Run(ctx.Done())
+	certs := sources.certs
 
 	started, counts := time.Now(), &stats.Stats{}
 	registry := routing.NewRegistry()
@@ -131,6 +293,9 @@ func run(log *slog.Logger) error {
 
 	var probes health.Registry
 	probes.AddReadiness("public certificate", func(context.Context) error { return certs.Ready() })
+	if sources.anchorFiles != nil {
+		probes.AddReadiness("trust anchors", func(context.Context) error { return sources.anchorFiles.Ready() })
+	}
 	probes.AddReadiness("egress lock", egressWatch.Ready)
 
 	handler := &proxy.Handler{
@@ -163,7 +328,8 @@ func run(log *slog.Logger) error {
 	public := server.Public(cfg.PublicAddr, server.OnlyHosts(served.Resolve, cfg.PublicPort, counts, handler), certs)
 	second := server.Public(cfg.SecondAddr, server.OnlyHosts(served.Resolve, cfg.SecondPort, counts, handler), certs)
 	front := &server.Front{
-		Hosts: served.Resolve, HostSet: shared, Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
+		Hosts: served.Resolve, HostSet: shared, Certs: certs, Anchors: cfg.Anchors, AnchorPool: sources.anchorPool,
+		RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity:      cfg.MaxClientValidity,
 		LogLimiter:             &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
 		MaxRegistering:         cfg.MaxRegistering,
@@ -178,7 +344,8 @@ func run(log *slog.Logger) error {
 		MaxPendingPerSource:    cfg.MaxPendingPerSource,
 		Stats:                  counts, Log: log,
 	}
-	lns, err := server.Listen(cfg.PublicAddr, cfg.SecondAddr)
+
+	lns, err := openPublicListeners(cfg)
 	if err != nil {
 		return err
 	}
@@ -187,8 +354,9 @@ func run(log *slog.Logger) error {
 	go func() { errs <- plain.ListenAndServe() }()
 	go func() { errs <- front.Serve(lns[0], public) }()
 	go func() { errs <- front.Serve(lns[1], second) }()
-	log.Info("public-ingress listening", "plain", cfg.Addr, "public", cfg.PublicAddr, "publicPort", cfg.PublicPort,
-		"second", cfg.SecondAddr, "secondPort", cfg.SecondPort, "task", cfg.TaskID)
+	log.Info("public-ingress listening", "standalone", cfg.Standalone, "plain", cfg.Addr,
+		"public", lns[0].Addr().String(), "publicPort", cfg.PublicPort,
+		"second", lns[1].Addr().String(), "secondPort", cfg.SecondPort, "task", cfg.TaskID)
 	select {
 	case err := <-errs:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -209,6 +377,19 @@ func run(log *slog.Logger) error {
 	_ = plain.Shutdown(context.Background())
 	counts.Log(log, cfg.SummaryInterval)
 	return err
+}
+
+func openPublicListeners(cfg config.Config) ([]net.Listener, error) {
+	if cfg.Standalone {
+		lns, adopted, err := server.SystemdListeners(cfg.PublicPort, cfg.SecondPort)
+		if err != nil {
+			return nil, err
+		}
+		if adopted {
+			return lns, nil
+		}
+	}
+	return server.Listen(cfg.PublicAddr, cfg.SecondAddr)
 }
 
 // lockEgress is the first stage, as root with CAP_NET_ADMIN: install the
