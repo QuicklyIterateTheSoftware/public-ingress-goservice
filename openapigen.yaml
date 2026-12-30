@@ -2,3 +2,15 @@
 exceptions:
   - route: /q/
     reason: health probes for the container's own check; the service has no API of its own and no OpenAPI document
+  - route: POST /mgmt/enroll
+    reason: internal standalone management endpoint multiplexed on port 8443 under ALPN public-ingress-mgmt/1 (enrollment token auth), not a public HTTP API
+  - route: DELETE /mgmt/enroll
+    reason: internal standalone management endpoint multiplexed on port 8443 under ALPN public-ingress-mgmt/1 (mTLS), not a public HTTP API
+  - route: GET /mgmt/status
+    reason: internal standalone management endpoint multiplexed on port 8443 under ALPN public-ingress-mgmt/1 (mTLS), not a public HTTP API
+  - route: PUT /mgmt/certificate
+    reason: internal standalone management endpoint multiplexed on port 8443 under ALPN public-ingress-mgmt/1 (mTLS), not a public HTTP API
+  - route: PUT /mgmt/trust-anchors
+    reason: internal standalone management endpoint multiplexed on port 8443 under ALPN public-ingress-mgmt/1 (mTLS), not a public HTTP API
+  - route: PUT /mgmt/binary
+    reason: internal standalone management endpoint multiplexed on port 8443 under ALPN public-ingress-mgmt/1 (mTLS), not a public HTTP API
