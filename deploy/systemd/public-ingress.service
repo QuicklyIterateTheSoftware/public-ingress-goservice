@@ -1,0 +1,30 @@
+[Unit]
+Description=QITS Public Ingress
+Documentation=https://qits.wohlben.eu/
+Requires=public-ingress.socket
+After=public-ingress.socket network-online.target
+
+[Service]
+Type=simple
+User=public-ingress
+Group=public-ingress
+StateDirectory=public-ingress
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ExecStartPre=+/usr/local/bin/public-ingress lock-egress --user public-ingress
+ExecStart=/usr/local/bin/public-ingress --standalone
+Restart=on-failure
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target

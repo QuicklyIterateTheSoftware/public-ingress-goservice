@@ -110,6 +110,7 @@ const (
 	nftaMetaDreg   = 1
 	nftaMetaKey    = 2
 	nftMetaOif     = 5
+	nftMetaSkuid   = 10
 	nftMetaNfproto = 15
 	nftMetaL4proto = 16
 
@@ -181,6 +182,18 @@ func accept() []byte {
 		nested(2, nested(nftaDataVerdict, attr(nftaVerdictCode, be32(nfAccept)))))
 }
 
+func drop() []byte {
+	return expr("immediate", attr(1, be32(nftRegVerdict)),
+		nested(2, nested(nftaDataVerdict, attr(nftaVerdictCode, be32(nfDrop)))))
+}
+
+func matchUID(uid uint32) [][]byte {
+	return [][]byte{
+		meta(nftMetaSkuid),
+		cmpEq(host32(uid)),
+	}
+}
+
 // Rules are the expressions of each rule, in order.
 func Rules() [][]byte {
 	established := [][]byte{
@@ -225,6 +238,50 @@ func Rules() [][]byte {
 	return out
 }
 
+// RulesForUID are the expressions of each per-UID egress rule, in order, for
+// standalone systemd hosts (public-153). Every rule is scoped to meta skuid
+// <uid>, ending with an explicit drop, so the output chain keeps policy accept
+// and all other host processes (SSH, unattended updates, etc.) are untouched.
+func RulesForUID(uid uint32) [][]byte {
+	prefix := matchUID(uid)
+	established := append(append([][]byte{}, prefix...),
+		expr("ct", attr(nftaCtKey, be32(nftCtState)), attr(nftaCtDreg, be32(nftReg1))),
+		expr("bitwise", attr(nftaBwSreg, be32(nftReg1)), attr(nftaBwDreg, be32(nftReg1)), attr(nftaBwLen, be32(4)),
+			nested(nftaBwMask, attr(nftaDataValue, host32(ctStateEstablished|ctStateRelated))),
+			nested(nftaBwXor, attr(nftaDataValue, host32(0)))),
+		expr("cmp", attr(nftaCmpSreg, be32(nftReg1)), attr(nftaCmpOp, be32(nftCmpNeq)),
+			nested(nftaCmpData, attr(nftaDataValue, host32(0)))),
+		accept(),
+	)
+	loopback4 := append(append([][]byte{}, prefix...),
+		meta(nftMetaOif), cmpEq(host32(loopbackIfindex)),
+		meta(nftMetaNfproto), cmpEq([]byte{nfprotoIPv4}),
+		payload(16, 4), cmpEq([]byte{127, 0, 0, 1}),
+		accept(),
+	)
+	loopback6 := append(append([][]byte{}, prefix...),
+		meta(nftMetaOif), cmpEq(host32(loopbackIfindex)),
+		meta(nftMetaNfproto), cmpEq([]byte{nfprotoIPv6}),
+		payload(24, 16), cmpEq([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+		accept(),
+	)
+	rejectTCP := append(append([][]byte{}, prefix...),
+		meta(nftMetaL4proto), cmpEq([]byte{ipprotoTCP}),
+		expr("reject", attr(nftaRejectType, be32(nftRejectIcmpxUnreach)),
+			attr(nftaRejectIcmpCode, []byte{nftRejectIcmpxAdminProhibited})),
+	)
+	dropOther := append(append([][]byte{}, prefix...), drop())
+	var out [][]byte
+	for _, r := range [][][]byte{established, loopback4, loopback6, rejectTCP, dropOther} {
+		var b []byte
+		for _, e := range r {
+			b = append(b, e...)
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
 // message is one netlink message with an nfgenmsg header.
 func message(typ, flags uint16, seq uint32, family uint8, resID uint16, attrs ...[]byte) []byte {
 	body := []byte{family, 0, byte(resID >> 8), byte(resID)}
@@ -246,6 +303,17 @@ func nft(msg uint16) uint16 { return nfnlSubsysNftable<<8 | msg }
 // and its rules. The kernel applies all of it or none. It returns the
 // batch and the sequence numbers that must be acknowledged.
 func Batch(seq uint32) ([]byte, []uint32) {
+	return buildBatch(seq, nfDrop, Rules())
+}
+
+// BatchForUID is the atomic transaction for standalone hosts: table inet
+// public_ingress, chain output with policy accept, and RulesForUID(uid) so
+// only sockets owned by uid are locked out of new outbound connections.
+func BatchForUID(seq, uid uint32) ([]byte, []uint32) {
+	return buildBatch(seq, nfAccept, RulesForUID(uid))
+}
+
+func buildBatch(seq, policy uint32, rules [][]byte) ([]byte, []uint32) {
 	var b []byte
 	var acks []uint32
 	add := func(m []byte, s uint32, ack bool) {
@@ -262,9 +330,9 @@ func Batch(seq uint32) ([]byte, []uint32) {
 	add(message(nft(nftMsgNewChain), nlmFRequest|nlmFCreate|nlmFAck, seq+4, nfprotoInet, 0,
 		attr(nftaChainTable, str(Table)), attr(nftaChainName, str(Chain)),
 		nested(nftaChainHook, attr(nftaHookHooknum, be32(nfInetLocalOut)), attr(nftaHookPrio, be32(0))),
-		attr(nftaChainPolicy, be32(nfDrop)), attr(nftaChainType, str("filter"))), seq+4, true)
+		attr(nftaChainPolicy, be32(policy)), attr(nftaChainType, str("filter"))), seq+4, true)
 	s := seq + 5
-	for _, r := range Rules() {
+	for _, r := range rules {
 		add(message(nft(nftMsgNewRule), nlmFRequest|nlmFCreate|nlmFAppend|nlmFAck, s, nfprotoInet, 0,
 			attr(nftaRuleTable, str(Table)), attr(nftaRuleChain, str(Chain)),
 			attr(nftaRuleExpressions|nlaFNested, r)), s, true)
@@ -277,6 +345,29 @@ func Batch(seq uint32) ([]byte, []uint32) {
 // Install sends the batch to the kernel and waits for every
 // acknowledgement. It needs CAP_NET_ADMIN in the network namespace.
 func Install() error {
+	batch, acks := Batch(uint32(os.Getpid()) << 8)
+	return installBatch(batch, acks)
+}
+
+// ErrRootUID is returned when InstallForUID is asked to lock UID 0.
+var ErrRootUID = errors.New("refusing to lock egress for UID 0 (root)")
+
+// InstallForUID atomically installs the per-UID egress lock for uid on a
+// standalone Linux host. It refuses UID 0 so root/SSH/system updates can never
+// be locked out, and fails closed with a clear error when nftables is
+// unavailable.
+func InstallForUID(uid uint32) error {
+	if uid == 0 {
+		return ErrRootUID
+	}
+	batch, acks := BatchForUID(uint32(os.Getpid())<<8, uid)
+	if err := installBatch(batch, acks); err != nil {
+		return fmt.Errorf("install per-UID nftables egress lock for uid %d (requires a Linux KVM host with nftables and CAP_NET_ADMIN): %w", uid, err)
+	}
+	return nil
+}
+
+func installBatch(batch []byte, acks []uint32) error {
 	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, netlinkNetfilter)
 	if err != nil {
 		return fmt.Errorf("open a netfilter netlink socket: %w", err)
@@ -287,7 +378,6 @@ func Install() error {
 	}
 	tv := syscall.Timeval{Sec: 5}
 	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
-	batch, acks := Batch(uint32(os.Getpid()) << 8)
 	if err := syscall.Sendto(fd, batch, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
 		return fmt.Errorf("send the nftables batch: %w", err)
 	}

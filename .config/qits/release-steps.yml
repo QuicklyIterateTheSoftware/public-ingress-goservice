@@ -1,0 +1,38 @@
+# Additions to the go-service archetype: cross-compile static Linux binaries for
+# standalone systemd hosts (public-153 / qits-5995) alongside the Docker image.
+build:
+  - name: build daemons
+    after: build and test
+    memory: 2000
+    timeout: 600
+    script: |
+      set -eu
+      ver="${QITS_VERSION:-dev}"
+      out="${QITS_STEP_TMP:-$(mktemp -d)}/daemons"
+      mkdir -p "$out"
+      for arch in amd64 arm64; do
+        echo "building public-ingress for linux/$arch ($ver)"
+        CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
+          -ldflags "-s -w -X main.version=$ver" \
+          -o "$out/public-ingress-linux-$arch" .
+        test -x "$out/public-ingress-linux-$arch"
+      done
+
+publish:
+  - name: publish daemons
+    after: publish image
+    memory: 2000
+    timeout: 600
+    script: |
+      set -eu
+      ver="${QITS_VERSION:?this step was told no QITS_VERSION}"
+      for arch in amd64 arm64; do
+        dir="dist/linux-$arch/out"
+        rm -rf "$dir"
+        mkdir -p "$dir"
+        echo "building public-ingress for linux/$arch ($ver)"
+        CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
+          -ldflags "-s -w -X main.version=$ver" \
+          -o "$dir/public-ingress" .
+        test -f "$dir/public-ingress"
+      done

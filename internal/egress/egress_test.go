@@ -60,6 +60,70 @@ func TestTheBatchHoldsTheRules(t *testing.T) {
 	}
 }
 
+func TestBatchForUIDUsesPolicyAcceptAndScopesEveryRuleToUID(t *testing.T) {
+	const uid uint32 = 999
+	raw, acks := BatchForUID(200, uid)
+	msgs, err := syscall.ParseNetlinkMessage(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var types []uint16
+	for _, m := range msgs {
+		types = append(types, m.Header.Type)
+	}
+	want := []uint16{
+		0x10,
+		10<<8 | 0, 10<<8 | 2, 10<<8 | 0, 10<<8 | 3,
+		10<<8 | 6, 10<<8 | 6, 10<<8 | 6, 10<<8 | 6, 10<<8 | 6,
+		0x11,
+	}
+	if len(types) != len(want) {
+		t.Fatalf("messages %x, want %x", types, want)
+	}
+	for i := range want {
+		if types[i] != want[i] {
+			t.Fatalf("messages %x, want %x", types, want)
+		}
+	}
+	if len(acks) != 9 || acks[0] != 201 || acks[8] != 209 {
+		t.Fatalf("acknowledged %v", acks)
+	}
+	chain := msgs[4].Data
+	for _, part := range [][]byte{
+		attr(nftaChainPolicy, be32(nfAccept)),
+		attr(nftaChainType, str("filter")),
+		nested(nftaChainHook, attr(nftaHookHooknum, be32(nfInetLocalOut)), attr(nftaHookPrio, be32(0))),
+	} {
+		if !bytes.Contains(chain, part) {
+			t.Errorf("the chain lacks %x", part)
+		}
+	}
+	skuidPrefix := append(meta(nftMetaSkuid), cmpEq(host32(uid))...)
+	for i := 5; i <= 9; i++ {
+		if !bytes.Contains(msgs[i].Data, skuidPrefix) {
+			t.Errorf("rule %d lacks meta skuid %d match", i-4, uid)
+		}
+	}
+	if !bytes.Contains(msgs[5].Data, host32(ctStateEstablished|ctStateRelated)) || !bytes.Contains(msgs[5].Data, str("ct")) {
+		t.Error("rule 1 does not match ct state established,related")
+	}
+	if !bytes.Contains(msgs[6].Data, []byte{127, 0, 0, 1}) || !bytes.Contains(msgs[7].Data, append(make([]byte, 15), 1)) {
+		t.Error("rules 2-3 do not match loopback 127.0.0.1 and ::1")
+	}
+	if !bytes.Contains(msgs[8].Data, str("reject")) {
+		t.Error("rule 4 does not reject TCP")
+	}
+	if !bytes.Contains(msgs[9].Data, drop()) {
+		t.Error("rule 5 does not drop remaining traffic for the UID")
+	}
+}
+
+func TestInstallForUIDRefusesRoot(t *testing.T) {
+	if err := InstallForUID(0); err != ErrRootUID {
+		t.Fatalf("InstallForUID(0) = %v, want ErrRootUID", err)
+	}
+}
+
 func fakeProbe(open map[string]Answer) Probe {
 	return func(_ context.Context, _, addr string) Answer {
 		if a, ok := open[addr]; ok {
