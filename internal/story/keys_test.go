@@ -478,16 +478,25 @@ func TestNestedEndpointsOpenAndKeyTheLongestDecides(t *testing.T) {
 
 func TestIssuerLinesBeforeTheFirstClaimOrMalformedChangeNothing(t *testing.T) {
 	e := start(t, keyHosts())
-	c := e.dial(t, "qits-onboarding-service")
-	c.Serve(echo("onboarding"))
 	k := newIssuerKey(t)
-	if err := c.Send(register.Message{Op: register.OpIssuerKeys, Keys: []string{k.text()}}); err != nil {
+
+	// An issuer line sent before the first claim is refused and changes nothing.
+	c1 := e.dial(t, "qits-onboarding-service")
+	c1.Serve(echo("onboarding"))
+	if err := c1.Send(register.Message{Op: register.OpIssuerKeys, Keys: []string{k.text()}}); err != nil {
 		t.Fatal(err)
 	}
-	mustClaim(t, c, "/onboarding", "/onboarding/key")
-	if n, _ := e.keys.Held(onboardingAt); n != 0 {
-		t.Fatalf("keys sent before the first claim are held: %d", n)
+	mustClaim(t, c1, "/onboarding", "/onboarding/key")
+	if n, m := e.keys.Held(onboardingAt); n != 0 || m != 0 {
+		t.Fatalf("keys sent before the first claim are held: %d keys, %d ended", n, m)
 	}
+	_ = c1.Session.Close()
+
+	// Fresh session so the 7 malformed lines and the two settle() repeat
+	// claims stay below maxStrikes (10): 7 + 2 = 9 strikes.
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(echo("onboarding"))
+	mustClaim(t, c, "/onboarding", "/onboarding/key")
 	five := []string{k.text(), k.text(), k.text(), k.text(), k.text()}
 	for _, line := range []register.Message{
 		{Op: register.OpIssuerKeys},
@@ -503,10 +512,6 @@ func TestIssuerLinesBeforeTheFirstClaimOrMalformedChangeNothing(t *testing.T) {
 	if err := c.SendRaw(`{"op":"ended","ended":[{"id":"AAAAAAAAAAAAAAAAAAAAAA","until":"soon"}]}`); err != nil {
 		t.Fatal(err)
 	}
-	settle(t, c, "/onboarding", "/onboarding/key")
-	if n, m := e.keys.Held(onboardingAt); n != 0 || m != 0 {
-		t.Fatalf("malformed lines changed the store: %d keys, %d ended", n, m)
-	}
 	// 257 ended ids in one line are malformed too.
 	var many []register.EndedKey
 	for range keys.MaxEndedPerLine + 1 {
@@ -515,14 +520,22 @@ func TestIssuerLinesBeforeTheFirstClaimOrMalformedChangeNothing(t *testing.T) {
 	if err := c.Send(register.Message{Op: register.OpEnded, Ended: many}); err != nil {
 		t.Fatal(err)
 	}
-	// Accepted lines are no strikes: this session has 8, and 12 accepted
-	// lines leave it open.
+	settle(t, c, "/onboarding", "/onboarding/key")
+	if n, m := e.keys.Held(onboardingAt); n != 0 || m != 0 {
+		t.Fatalf("malformed lines changed the store: %d keys, %d ended", n, m)
+	}
+	// Accepted lines are no strikes: this session has 8 (7 malformed + 1
+	// settle), and 12 accepted pairs plus the final settle (strike 9) leave
+	// it open and serving.
 	for range 12 {
 		sendIssuerLines(t, c, many[:1], k)
 	}
 	settle(t, c, "/onboarding", "/onboarding/key")
 	if n, m := e.keys.Held(onboardingAt); n != 1 || m != 1 {
 		t.Fatalf("after accepted lines: %d keys, %d ended", n, m)
+	}
+	if res, body := e.get(t, "/onboarding/page", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("session closed after accepted issuer lines: %d %s", res.StatusCode, body)
 	}
 }
 
