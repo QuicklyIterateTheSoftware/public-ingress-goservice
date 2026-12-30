@@ -6,7 +6,7 @@ require (
 	github.com/hashicorp/yamux v0.1.2
 	golang.org/x/net v0.60.0
 	qits.wohlben.eu/public-ingress-golib v0.20261230.93306
-	qits.wohlben.eu/qits-integrations-golib v0.20261230.110851
+	qits.wohlben.eu/qits-integrations-golib v0.20261230.121633
 )
 
 require (
