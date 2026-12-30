@@ -1,0 +1,33 @@
+# Additions to the go-service archetype: cross-compile static Linux binaries for
+# standalone systemd hosts (public-153 / qits-5995) alongside the Docker image.
+build:
+  - name: build daemons
+    after: build and test
+    memory: 2000
+    timeout: 600
+    script: |
+      set -eu
+      ver="${QITS_VERSION:-dev}"
+      out="${QITS_STEP_TMP:-$(mktemp -d)}/daemons"
+      mkdir -p "$out"
+      for arch in amd64 arm64; do
+        echo "building public-ingress for linux/$arch ($ver)"
+        CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
+          -ldflags "-s -w -X main.version=$ver" \
+          -o "$out/public-ingress-linux-$arch" .
+        test -x "$out/public-ingress-linux-$arch"
+      done
+
+publish:
+  # The platform builds the targets `binary` and `sbom` after this step, and tells them no version.
+  # The tag makes the SBOM name the module's version.
+  - name: version and SBOM of the daemon
+    memory: 1000
+    script: |
+      printf '%s\n' "$QITS_VERSION" > version
+      tree=$(pwd -P)
+      copy=$(mktemp -d)/tree
+      git -c advice.detachedHead=false clone --quiet --no-tags --depth 1 "file://$tree" "$copy"
+      git -C "$copy" tag "v$QITS_VERSION"
+      mkdir -p .sbom/daemon
+      cyclonedx-gomod app -json -output .sbom/daemon/sbom.json -main . "$copy"

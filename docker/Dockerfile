@@ -42,6 +42,26 @@ RUN --mount=type=secret,id=qits-client-id \
 COPY . .
 RUN GOPROXY=off go build -trimpath -ldflags '-s -w' -o /out/public-ingress .
 
+# --- standalone daemons, a file per architecture (public-153 / qits-5995) -----------------------
+FROM build AS daemon
+# The version: the build argument, or the file that the release writes (.config/qits/release-steps.yml).
+ARG QITS_VERSION
+RUN set -eu; \
+    version="${QITS_VERSION:-$(cat version 2>/dev/null || echo dev)}"; \
+    for arch in amd64 arm64; do \
+      mkdir -p "/daemon/$arch/out"; \
+      GOPROXY=off GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false \
+        -ldflags "-s -w -X main.version=$version" \
+        -o "/daemon/$arch/out/public-ingress" .; \
+    done; \
+    test "$("/daemon/$(go env GOHOSTARCH)/out/public-ingress" -version)" = "$version"
+
+FROM scratch AS binary
+COPY --from=daemon /daemon /
+
+FROM scratch AS sbom
+COPY .sbom/daemon/sbom.json /sbom.json
+
 # --- runtime ------------------------------------------------------------------------------------
 FROM registry.qits.${QITS_DOMAIN}/redhat/ubi9/ubi-minimal:9.6
 WORKDIR /work

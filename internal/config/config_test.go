@@ -241,3 +241,48 @@ func TestTheWorstCaseCountsTheIssuers(t *testing.T) {
 		t.Fatalf("the worst case beside the limits is %d bytes, less than the process and %d issuers", limits.Budget(), keys.MaxIssuers)
 	}
 }
+
+func TestStandaloneDefaultsAndDay0WithoutAnchors(t *testing.T) {
+	setAll(t, "")
+	t.Setenv("QITS_PUBLIC_STANDALONE", "")
+	t.Setenv("QITS_PUBLIC_STATE_DIR", "")
+
+	c, err := LoadWithOptions(Options{Standalone: true})
+	if err != nil {
+		t.Fatalf("standalone day-0 load failed: %v", err)
+	}
+	if !c.Standalone {
+		t.Fatal("Standalone is false")
+	}
+	if c.Addr != DefaultStandaloneAddr {
+		t.Fatalf("Addr = %q, want %q", c.Addr, DefaultStandaloneAddr)
+	}
+	if c.StateDir != DefaultStateDir ||
+		c.CertFile != "/var/lib/public-ingress/tls.crt" ||
+		c.KeyFile != "/var/lib/public-ingress/tls.key" ||
+		c.AnchorsFile != "/var/lib/public-ingress/trust-anchors.pem" ||
+		c.MgmtCertFile != "/var/lib/public-ingress/mgmt-host.crt" ||
+		c.MgmtKeyFile != "/var/lib/public-ingress/mgmt-host.key" {
+		t.Fatalf("unexpected standalone paths: %+v", c)
+	}
+	if c.Anchors != nil {
+		t.Fatal("expected nil static Anchors when QITS_TRUST_ANCHORS is unset in standalone mode")
+	}
+
+	// Custom state dir via env + standalone via env.
+	t.Setenv("QITS_PUBLIC_STANDALONE", "true")
+	t.Setenv("QITS_PUBLIC_STATE_DIR", "/tmp/custom-state")
+	c2, err := Load()
+	if err != nil {
+		t.Fatalf("env standalone load failed: %v", err)
+	}
+	if !c2.Standalone || c2.StateDir != "/tmp/custom-state" || c2.MgmtCertFile != "/tmp/custom-state/mgmt-host.crt" {
+		t.Fatalf("unexpected env standalone config: %+v", c2)
+	}
+
+	// Invalid boolean stops start.
+	t.Setenv("QITS_PUBLIC_STANDALONE", "maybe")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid QITS_PUBLIC_STANDALONE was accepted")
+	}
+}

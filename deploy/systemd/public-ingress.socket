@@ -1,0 +1,12 @@
+[Unit]
+Description=QITS Public Ingress TLS Sockets (443, 8443)
+Documentation=https://qits.wohlben.eu/
+
+[Socket]
+ListenStream=0.0.0.0:443
+ListenStream=0.0.0.0:8443
+NoDelay=yes
+ReusePort=no
+
+[Install]
+WantedBy=sockets.target

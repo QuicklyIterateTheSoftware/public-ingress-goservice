@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -156,13 +157,36 @@ type Config struct {
 	// the registration protocol (QITS_PUBLIC_STATUS_PRINCIPAL, default
 	// application:qits-deployments-goservice).
 	StatusPrincipal string
+	// Standalone runs public-ingress directly on a host under systemd
+	// (QITS_PUBLIC_STANDALONE=true or --standalone). State is loaded from
+	// StateDir, the plain health listener defaults to 127.0.0.1:8080, and
+	// missing public cert or trust anchors are allowed on day 0.
+	Standalone bool
+	// StateDir is the persistent state directory in standalone mode
+	// (QITS_PUBLIC_STATE_DIR or --state-dir, default /var/lib/public-ingress).
+	StateDir string
+	// AnchorsFile is the CA-only PEM trust anchor bundle in standalone mode
+	// (<StateDir>/trust-anchors.pem).
+	AnchorsFile string
+	// MgmtCertFile and MgmtKeyFile are the machine-local TLS identity in
+	// standalone mode (<StateDir>/mgmt-host.{crt,key}).
+	MgmtCertFile string
+	MgmtKeyFile  string
 }
 
 // The defaults of the certificate files, as `tls: wildcard` names them.
 const (
-	DefaultCertFile = "/run/secrets/qits-tls.crt"
-	DefaultKeyFile  = "/run/secrets/qits-tls.key"
+	DefaultCertFile       = "/run/secrets/qits-tls.crt"
+	DefaultKeyFile        = "/run/secrets/qits-tls.key"
+	DefaultStateDir       = "/var/lib/public-ingress"
+	DefaultStandaloneAddr = "127.0.0.1:8080"
 )
+
+// Options carries CLI flag overrides for LoadWithOptions.
+type Options struct {
+	Standalone bool
+	StateDir   string
+}
 
 // DefaultMaxClientValidity is a workload certificate's window (P1D, with
 // notBefore set back 5 min: qits-certificates' workload.validity and
@@ -180,14 +204,43 @@ func port(name, def string) (string, error) {
 
 // Load reads the configuration from the environment.
 func Load() (Config, error) {
-	c := Config{
-		Addr:       get("QITS_HTTP_ADDR", ":8080"),
-		PublicAddr: get("QITS_PUBLIC_ADDR", ":8443"),
-		SecondAddr: get("QITS_PUBLIC_SECOND_ADDR", ":8444"),
-		CertFile:   get("QITS_TLS_CERT_FILE", DefaultCertFile),
-		KeyFile:    get("QITS_TLS_KEY_FILE", DefaultKeyFile),
+	return LoadWithOptions(Options{})
+}
+
+// LoadWithOptions reads the configuration from the environment with optional
+// CLI flag overrides.
+func LoadWithOptions(opts Options) (Config, error) {
+	standalone, err := envBool("QITS_PUBLIC_STANDALONE")
+	if err != nil {
+		return Config{}, err
 	}
-	var err error
+	standalone = standalone || opts.Standalone
+
+	var c Config
+	c.Standalone = standalone
+	if standalone {
+		stateDir := strings.TrimSpace(opts.StateDir)
+		if stateDir == "" {
+			stateDir = get("QITS_PUBLIC_STATE_DIR", DefaultStateDir)
+		}
+		c.StateDir = stateDir
+		c.Addr = get("QITS_HTTP_ADDR", DefaultStandaloneAddr)
+		c.PublicAddr = get("QITS_PUBLIC_ADDR", ":8443")
+		c.SecondAddr = get("QITS_PUBLIC_SECOND_ADDR", ":8444")
+		c.CertFile = get("QITS_TLS_CERT_FILE", filepath.Join(stateDir, "tls.crt"))
+		c.KeyFile = get("QITS_TLS_KEY_FILE", filepath.Join(stateDir, "tls.key"))
+		c.AnchorsFile = filepath.Join(stateDir, "trust-anchors.pem")
+		c.MgmtCertFile = filepath.Join(stateDir, "mgmt-host.crt")
+		c.MgmtKeyFile = filepath.Join(stateDir, "mgmt-host.key")
+	} else {
+		c = Config{
+			Addr:       get("QITS_HTTP_ADDR", ":8080"),
+			PublicAddr: get("QITS_PUBLIC_ADDR", ":8443"),
+			SecondAddr: get("QITS_PUBLIC_SECOND_ADDR", ":8444"),
+			CertFile:   get("QITS_TLS_CERT_FILE", DefaultCertFile),
+			KeyFile:    get("QITS_TLS_KEY_FILE", DefaultKeyFile),
+		}
+	}
 	if c.CertInterval, err = duration("QITS_TLS_RELOAD_INTERVAL", time.Minute); err != nil {
 		return c, err
 	}
@@ -200,8 +253,10 @@ func Load() (Config, error) {
 	if c.SecondPort, err = port("QITS_PUBLIC_SECOND_PORT", "443"); err != nil {
 		return c, err
 	}
-	if c.Anchors, err = Anchors(os.Getenv("QITS_TRUST_ANCHORS")); err != nil {
-		return c, err
+	if rawAnchors := os.Getenv("QITS_TRUST_ANCHORS"); !standalone || strings.TrimSpace(rawAnchors) != "" {
+		if c.Anchors, err = Anchors(rawAnchors); err != nil {
+			return c, err
+		}
 	}
 	if c.HoldWindow, err = duration("QITS_PUBLIC_HOLD_WINDOW", 30*time.Second); err != nil {
 		return c, err
@@ -375,6 +430,21 @@ func get(name, def string) string {
 		return v
 	}
 	return def
+}
+
+func envBool(name string) (bool, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return false, nil
+	}
+	switch strings.ToLower(v) {
+	case "true", "1":
+		return true, nil
+	case "false", "0":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s: %q is not a boolean (true or false)", name, v)
+	}
 }
 
 func duration(name string, def time.Duration) (time.Duration, error) {

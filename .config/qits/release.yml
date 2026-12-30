@@ -4,8 +4,12 @@
 archetype: go-service
 
 # An image is always qits/<application>, whatever its project is.
+# Standalone Linux binaries are published alongside the Docker image during the
+# qits-5995 transition from Swarm to systemd.
 artifacts:
   - { type: docker, name: qits/public-ingress, sbom: .sbom/sbom.json }
+  - { type: daemon, name: public-ingress-linux-amd64, path: out/amd64, sbom: .sbom/daemon/sbom.json }
+  - { type: daemon, name: public-ingress-linux-arm64, path: out/arm64, sbom: .sbom/daemon/sbom.json }
 
 # No docs artifact and no docs/openapi.yml: the service has no API of its own, and health probes
 # stay out of an OpenAPI document (as in qits-githost-goservice). Without the document the QA
