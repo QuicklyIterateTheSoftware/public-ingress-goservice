@@ -19,21 +19,15 @@ build:
       done
 
 publish:
-  - name: publish daemons
-    after: publish image
-    memory: 2000
-    timeout: 600
-    writes: [dist/linux-amd64/out, dist/linux-arm64/out]
+  # The platform builds the targets `binary` and `sbom` after this step, and tells them no version.
+  # The tag makes the SBOM name the module's version.
+  - name: version and SBOM of the daemon
+    memory: 1000
     script: |
-      set -eu
-      ver="${QITS_VERSION:?this step was told no QITS_VERSION}"
-      for arch in amd64 arm64; do
-        dir="dist/linux-$arch/out"
-        rm -rf "$dir"
-        mkdir -p "$dir"
-        echo "building public-ingress for linux/$arch ($ver)"
-        CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
-          -ldflags "-s -w -X main.version=$ver" \
-          -o "$dir/public-ingress" .
-        test -f "$dir/public-ingress"
-      done
+      printf '%s\n' "$QITS_VERSION" > version
+      tree=$(pwd -P)
+      copy=$(mktemp -d)/tree
+      git -c advice.detachedHead=false clone --quiet --no-tags --depth 1 "file://$tree" "$copy"
+      git -C "$copy" tag "v$QITS_VERSION"
+      mkdir -p .sbom/daemon
+      cyclonedx-gomod app -json -output .sbom/daemon/sbom.json -main . "$copy"
