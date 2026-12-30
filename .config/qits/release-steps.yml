@@ -23,6 +23,7 @@ publish:
     after: publish image
     memory: 2000
     timeout: 600
+    writes: [dist/linux-amd64/out, dist/linux-arm64/out]
     script: |
       set -eu
       ver="${QITS_VERSION:?this step was told no QITS_VERSION}"
