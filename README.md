@@ -8,7 +8,9 @@ CA writes it in. A service whose certificate states nothing may publish nothing.
 refused, and a path that is not `open` answers only to a request with a valid download key (see
 "Download keys").
 
-It deploys as the application `public-ingress` (image `qits/public-ingress`) of the project `public`.
+It deploys as the application `public-ingress` (signed standalone Linux daemon binaries
+`public-ingress-linux-amd64` and `public-ingress-linux-arm64`) of the project `public` onto a
+standalone `public-endpoint` host (qits-5995 / qits-6061 / public-155).
 
 **It shares no network with a private service and opens no connection of its own** (qits-3523). A
 service reaches it at its project's public host, through the internet, like any client. Public
@@ -71,10 +73,15 @@ The service starts with no host and no service known, and serves what the certif
 
 ## What the deployer hands over
 
-| What | Variable | A change |
+In standalone mode (`--standalone`, managed by `public-ingress.service`), the deployer delivers the
+public certificate, trust anchors, and signed binary updates over `public-ingress-mgmt/1` into
+`/var/lib/public-ingress`:
+
+| What | Standalone state file | Live reload |
 |---|---|---|
-| Its own certificate for `*.public.<domain>` | `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | deploys the ingress again |
-| The platform's trust anchors | `QITS_TRUST_ANCHORS` | deploys the ingress again |
+| Its own certificate for `*.public.<domain>` | `/var/lib/public-ingress/tls.crt`, `/var/lib/public-ingress/tls.key` | live-reloaded in memory |
+| The platform's trust anchors | `/var/lib/public-ingress/trust-anchors.pem` | live-reloaded in memory |
+| Signed daemon binary update | staged in `/var/lib/public-ingress/updates/` | verified and applied by `public-ingress-updater.service` |
 
 What a service may publish comes with the service, in its workload certificate: a new path or a new
 project needs no release of the ingress. Only the ingress's own releases, its own certificate and
@@ -343,25 +350,28 @@ nothing of the host's part.
 **Memory.** `internal/config` `Budget` adds up the worst case of all limits: ~297 MiB, with 16
 issuers of download keys (1 MiB each), a certificate's statement (8 KiB) for each session and each
 of the 128 remembered applications, 256 conflicts, and a status answer of 4 MiB. The number of hosts
-does not change it. The deployment has `memory: 352m`. The service sets the Go heap's soft limit to
-85 % of that (299 MiB) and refuses to start when the worst case does not fit.
+does not change it. When a cgroup memory limit is present (352 MiB reference budget), the service
+sets the Go heap's soft limit to 85 % of that (299 MiB) and refuses to start when the worst case
+does not fit.
 
 ## No connection out
 
-A container that publishes a port can still route out through the host. So the service locks itself:
+A public-endpoint host still has network routes out through the internet. So the daemon locks its
+own UID before serving:
 
-1. The image runs as user 1001. Only the binary gains `NET_ADMIN`, from a file capability, and the
-   deployment grants it (`cap_add: NET_ADMIN`). As root or outside a container it does not start.
-2. It installs nftables rules in its own network namespace (table `inet public_ingress`). Answers and
-   loopback pass, on whichever port they came in. Every new connection out is blocked, name lookups too.
-3. It tries connections that must fail: the gateway, DNS, an address beyond the route, IPv6. A TCP
-   connection counts as blocked only when the rules' own reject ends it: the ICMP error
-   "administratively prohibited", sent by the container's own address. The kernel limits how many
-   ICMP errors it sends, so an attempt that hears nothing in 250 ms is made again, up to 10 times.
-   Any other answer, or silence in every attempt, stops the start. UDP counts as blocked only on
-   EPERM. The check usually takes milliseconds, at worst 2.5 s.
-4. It drops every capability, sets `no_new_privs` and executes itself again, so nothing in the
-   process can change the rules. Then it checks again and serves.
+1. In standalone systemd mode (`deploy/systemd/public-ingress.service`), `ExecStartPre=+` runs
+   `/usr/local/bin/public-ingress lock-egress --user public-ingress` as root to install per-UID
+   nftables rules (`table inet public_ingress`) blocking every new outbound connection for the
+   `public-ingress` user while permitting established replies and loopback.
+2. The service itself starts directly as the unprivileged `public-ingress` user with zero
+   capabilities (`CapabilityBoundingSet=`, `AmbientCapabilities=`, `NoNewPrivileges=yes`).
+3. Before serving, it verifies that it holds no privilege and tries connections that must fail:
+   the gateway, DNS, an address beyond the route, IPv6. A TCP connection counts as blocked only
+   when the rules' own reject ends it: the ICMP error "administratively prohibited", sent by the
+   host's own address. The kernel limits how many ICMP errors it sends, so an attempt that hears
+   nothing in 250 ms is made again, up to 10 times. Any other answer, or silence in every attempt,
+   stops the start. UDP counts as blocked only on EPERM. The check usually takes milliseconds, at
+   worst 2.5 s.
 
 Any failed step stops the start, and no setting skips it. The check runs every minute. An open
 connection logs ERROR (`egress-open`) and readiness is DOWN.
@@ -370,12 +380,12 @@ connection logs ERROR (`egress-open`) and readiness is DOWN.
 
 | Port | What | Reachable from |
 |---|---|---|
-| 8443 | TLS, HTTP/2 and HTTP/1.1, and the registration, as the public port 8443 | the internet, on the node's port 8443 |
-| 8444 | the same, as the public port 443 | the internet, on the node's port `443` (host mode) |
-| 8080 | `/q/health/live`, `/q/health/ready` | the container itself |
+| 443 | TLS, HTTP/2 and HTTP/1.1, and the registration, as the public port 443 | the internet, bound via `public-ingress.socket` |
+| 8443 | TLS, HTTP/2 and HTTP/1.1, and the registration, as the public port 8443 | the internet, bound via `public-ingress.socket` |
+| 127.0.0.1:8080 / Unix socket | `/q/health/live`, `/q/health/ready` | loopback and local updater health socket only |
 
-443 needs a listener of its own because swarm binds only one host port to a container port in host
-mode. Both always listen; if one cannot, the service does not start. A service may register over either.
+Both public ports always listen via systemd socket activation; if one cannot, the service does not
+start. A service may register over either.
 
 It writes JSON lines to standard output, nothing else. Look for `event`: `registered`, `refused` (with
 `reason`), `issuer-keys`, `handover`, `release`, `evicted`, `session-end`, `egress-open`, and every 5 minutes
@@ -387,10 +397,14 @@ about a session have its `host`. A 404 and a 401 are only counted.
 
 ## A release
 
-A host port has one owner, so a release stops the old task first. The ingress is dark for the drain
-(up to 10 s) and about 2 to 5 s more (at worst another 5 s, when both checks of the lock take their
-full 2.5 s), for every project at once. For its first 30 s a new task holds a request for a path
-whose service is not there, known or not, up to 10 s while the services dial again.
+A release ships signed `public-ingress-linux-amd64` and `public-ingress-linux-arm64` daemon
+binaries (no Docker image). `qits-deployments-goservice` stages the signed binary onto the
+`public-endpoint` over `public-ingress-mgmt/1`; `public-ingress-updater.service` verifies the
+Ed25519 signature offline, atomically swaps `/usr/local/bin/public-ingress`, restarts
+`public-ingress.service`, and checks `/q/health/live` over the local Unix health socket (rolling
+back on failure). On SIGTERM the old daemon drains running requests for up to 10 s; for its first
+30 s the new daemon holds a request for a path whose service is not yet back up to 10 s while the
+services dial again.
 
 ## Settings
 
@@ -426,7 +440,8 @@ with `QITS_PUBLIC_`, as in qits-public.
 
     go vet ./... && go test ./...
 
-- The service itself starts only in its container. The tests do not need one.
+- The daemon itself runs in standalone systemd mode on a `public-endpoint` host. The tests do not
+  need one.
 - `internal/story` runs the whole service in one process with two test CAs and small services.
   `alias_test.go` there has the alias and the two listeners, `hosts_test.go` the rules between hosts, `certificates_test.go` those of the certificates'
   statements (`testpki` `CA.Stated` writes them into a workload certificate).
@@ -434,4 +449,5 @@ with `QITS_PUBLIC_`, as in qits-public.
   and fail without it. A web proxy of the machine does not matter: they switch it off for Chrome.
 - `internal/contracts` needs libpact_ffi (see the README of qits-integrations-golib). The service
   makes no call and has no API, so it has no pacts, no golden masters and no OpenAPI document.
-- `deployment_test.go` holds the deployment to isolated, one port, and the memory figures above.
+- `deployment_test.go` holds the deployment declaration, Dockerfile, release configuration, and
+  memory figures to standalone daemon-only packaging with no Swarm keys or Docker runtime image.

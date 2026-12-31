@@ -32,10 +32,11 @@ func declaration(t *testing.T) map[string]string {
 	return keys
 }
 
-// Criterion 1 of qits-3523, as far as this repository states it: public-ingress
-// is attached to no network a private service is on. It is isolated, has no
-// route (no edge reaches it), no idp client or database, and publishes only
-// the two public ports.
+// Criterion 1 of qits-3523 & public-155/qits-6061: public-ingress runs on a
+// standalone public-endpoint machine with no Swarm container or overlay
+// network. deployments.yml declares only application, public_ingress, and a
+// standalone-era rollback_floor, with no Swarm-only keys and no platform
+// routes, resources, or storage.
 func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 	d := declaration(t)
 	want := map[string]string{
@@ -43,34 +44,31 @@ func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 		// The deployer hands the certificate for *.public.<domain> only to this
 		// application of this repository, and only with this key (qits-5006).
 		"public_ingress": "true",
-		"health_path":    "/q/health/ready",
-		"exposure":       "isolated",
-		"publishes":      "443:8444, 8443:8443",
-		// Host mode: every client shows its own address (qits-3523).
-		"publish_mode": "host",
-		// A host port has one binder: the old task stops first.
-		"update_order": "stop-first",
-		"tls":          "own",
-		// A swarm secret never changes inside a task.
-		"certificate_reload": "restart",
-		// The egress lock (qits-3523): the process needs NET_ADMIN for its
-		// first moment, to block every outbound connection.
-		"cap_add": "NET_ADMIN",
+		"rollback_floor": "2026.1230.183732",
 	}
 	for k, v := range want {
 		if d[k] != v {
 			t.Errorf("%s: %q, want %q", k, d[k], v)
 		}
 	}
-	for _, k := range []string{"routes", "resources", "networks", "aliases", "replicas", "host", "public_name", "renamed_from", "ingress", "volumes"} {
+	if strings.TrimSpace(d["rollback_floor_reason"]) == "" {
+		t.Error("rollback_floor_reason is empty")
+	}
+	for _, k := range []string{
+		"routes", "resources", "networks", "aliases", "replicas", "host",
+		"public_name", "renamed_from", "ingress", "volumes", "binds",
+		"exposure", "cap_add", "publishes", "publish_mode", "update_order",
+		"stop_grace_period", "memory", "health_path", "health_cmd",
+		"tls", "certificate_reload", "dns_resolver", "variants",
+	} {
 		if v, ok := d[k]; ok {
-			t.Errorf("%s: %q; an isolated public host declares none", k, v)
+			t.Errorf("%s: %q; standalone daemon public-ingress declares no Swarm or platform-network key", k, v)
 		}
 	}
 }
 
 // Criterion 5: the internal registration listener, its port and its tasks
-// name are gone from the code and the image.
+// name are gone from the code and the Dockerfile.
 func TestNoInternalRegistrationAddressRemains(t *testing.T) {
 	err := filepath.WalkDir(".", func(path string, e os.DirEntry, err error) error {
 		if err != nil {
@@ -99,43 +97,69 @@ func TestNoInternalRegistrationAddressRemains(t *testing.T) {
 	}
 }
 
-// The image starts as root, so the egress lock can be installed, and the
-// binary is not writable by the user the service drops to.
-func TestTheImageRunsAsAUserWithTheNetAdminFileCapability(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("docker", "Dockerfile"))
+// public-155 / qits-6061: public-ingress ships signed standalone Linux daemon
+// binaries only. docker/Dockerfile keeps only the build, daemon, binary, and
+// sbom stages (no UBI runtime image stage), and release.yml declares the
+// go-library archetype with linux-amd64 and linux-arm64 daemon artifacts and no
+// docker image.
+func TestStandaloneDaemonPackagingDropsDockerRuntimeImage(t *testing.T) {
+	dockerfile, err := os.ReadFile(filepath.Join("docker", "Dockerfile"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var user string
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.HasPrefix(line, "USER ") {
-			user = strings.TrimSpace(strings.TrimPrefix(line, "USER "))
+	df := string(dockerfile)
+	for _, want := range []string{
+		"AS build",
+		"FROM build AS daemon",
+		"FROM scratch AS binary",
+		"FROM scratch AS sbom",
+	} {
+		if !strings.Contains(df, want) {
+			t.Errorf("docker/Dockerfile missing %q", want)
 		}
 	}
-	// Not root: every exec in the container, the health check included,
-	// runs as this user, and must hold no capability.
-	// Group 0 reads the certificate files the deployer mounts as
-	// root:root, mode 0440.
-	if user != "1001:0" {
-		t.Errorf("the image runs as %q, want 1001:0", user)
+	for _, gone := range []string{
+		"ubi-minimal",
+		"\nEXPOSE ",
+		"setcap ",
+		"\nUSER ",
+		"\nENTRYPOINT ",
+	} {
+		if strings.Contains(df, gone) {
+			t.Errorf("docker/Dockerfile still contains runtime image directive %q", gone)
+		}
 	}
-	if !strings.Contains(string(raw), "--chown=0:0 --chmod=0755 /out/public-ingress") {
-		t.Error("the binary is not root-owned and read-only for the service's user")
+
+	releaseYML, err := os.ReadFile(filepath.Join(".config", "qits", "release.yml"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Only the binary gains NET_ADMIN, and only when it starts.
-	if !strings.Contains(string(raw), "\nRUN setcap cap_net_admin+ep /work/public-ingress\n") {
-		t.Error("the binary carries no NET_ADMIN file capability")
+	rel := string(releaseYML)
+	for _, want := range []string{
+		"archetype: go-library",
+		"type: daemon, name: public-ingress-linux-amd64",
+		"type: daemon, name: public-ingress-linux-arm64",
+	} {
+		if !strings.Contains(rel, want) {
+			t.Errorf(".config/qits/release.yml missing %q", want)
+		}
+	}
+	for _, gone := range []string{
+		"archetype: go-service",
+		"type: docker",
+		"qits/public-ingress",
+	} {
+		if strings.Contains(rel, gone) {
+			t.Errorf(".config/qits/release.yml still contains %q", gone)
+		}
 	}
 }
 
-// The per-address caps and rates need each client's own address. Swarm's
-// ingress mode hides it behind the routing mesh's, so the service publishes
-// in host mode only, and nothing in the image or the deployment may name
-// the removed QITS_PUBLIC_CLIENT_ADDRESSES (the start refuses it).
-func TestTheServicePublishesInHostModeOnly(t *testing.T) {
-	if mode := declaration(t)["publish_mode"]; mode != "host" {
-		t.Fatalf("publish_mode %v, want host: public-ingress needs every client's own address", mode)
-	}
+// The per-address caps and rates need each client's own address. In standalone
+// systemd mode the host socket unit binds 443 and 8443 directly on the host,
+// and nothing in the Dockerfile or deployment declaration may name the removed
+// QITS_PUBLIC_CLIENT_ADDRESSES (the start refuses it).
+func TestTheServiceBindsClientAddressesDirectly(t *testing.T) {
 	for _, f := range []string{filepath.Join("docker", "Dockerfile"), filepath.Join(".config", "qits", "deployments.yml")} {
 		raw, err := os.ReadFile(f)
 		if err != nil {
@@ -145,10 +169,18 @@ func TestTheServicePublishesInHostModeOnly(t *testing.T) {
 			t.Fatalf("%s names the removed QITS_PUBLIC_CLIENT_ADDRESSES", f)
 		}
 	}
+	sock, err := os.ReadFile(filepath.Join("deploy", "systemd", "public-ingress.socket"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ListenStream=0.0.0.0:443", "ListenStream=0.0.0.0:8443"} {
+		if !strings.Contains(string(sock), want) {
+			t.Errorf("public-ingress.socket missing %q", want)
+		}
+	}
 }
 
-// The README and the deployment state the worst case Budget computes with
-// the defaults, and the memory the deployment declares.
+// The README states the worst case Budget computes with the defaults.
 func TestTheMemoryFiguresAgree(t *testing.T) {
 	t.Setenv("QITS_TRUST_ANCHORS", string(testpki.NewCA(t, "anchors").PEM))
 	cfg, err := config.Load()
@@ -160,17 +192,7 @@ func TestTheMemoryFiguresAgree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deploy, err := os.ReadFile(filepath.Join(".config", "qits", "deployments.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, text := range map[string]string{"README.md": string(readme), "deployments.yml": string(deploy)} {
-		if !strings.Contains(text, want) {
-			t.Errorf("%s does not state the worst case %s", name, want)
-		}
-	}
-	mem := declaration(t)["memory"]
-	if !strings.Contains(string(readme), "`memory: "+mem+"`") {
-		t.Errorf("README.md does not state memory: %s", mem)
+	if !strings.Contains(string(readme), want) {
+		t.Errorf("README.md does not state the worst case %s", want)
 	}
 }

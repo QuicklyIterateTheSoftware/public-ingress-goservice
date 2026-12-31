@@ -156,9 +156,9 @@ func b64(der []byte) string {
 	return b.String()
 }
 
-// The defaults' worst case fits the 352 MiB the deployment declares, under
-// the soft limit; it would not fit the 128 MiB of before. Limits whose worst
-// case is over the container's memory stop the start.
+// The defaults' worst case fits a 352 MiB memory budget under the 85 % soft
+// limit; it would not fit 256 MiB. Limits whose worst case exceeds the limit
+// stop the start.
 func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
 	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
 	c, err := Load()
@@ -172,13 +172,6 @@ func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
 	// service leaves open, response headers) do not fit 256 MiB.
 	if err := c.Fits(256 << 20); err == nil {
 		t.Fatalf("the defaults (%d MiB) fit 256 MiB; the budget misses a bound", c.Budget()>>20)
-	}
-	raw, err := os.ReadFile("../../.config/qits/deployments.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), "\nmemory: 352m\n") {
-		t.Fatal("deployments.yml does not declare memory: 352m")
 	}
 	t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "1024")
 	t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "1024")

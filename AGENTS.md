@@ -14,11 +14,12 @@ No test skips: a test runs or fails.
   opened. No idp token, no fetch of what a service may publish, no telemetry export. What it needs
   comes from the deployer at deploy time. A new outbound call breaks the owner's ruling; it is not a
   pact to add.
-- **It shares no network with a private service.** `exposure: isolated`; services reach it at their
-  project's public host. Never add `routes:`, `resources:` or a listener for the services alone.
-- **Only the public ports are published**, 8443 and 443. Never publish 8080. 8444 is the listener of the public
-  port 443 (qits-5347). Both listeners share one `Front` and one
-  handler: a limit of one listener alone would double what a client may use.
+- **It shares no network with a private service.** It runs as a standalone daemon on a
+  `public-endpoint` host (no Docker image, no Swarm service); services reach it at their project's
+  public host. Never add `routes:`, `resources:`, Swarm keys, or a listener for the services alone.
+- **Only the public ports are exposed**, 443 and 8443 (`deploy/systemd/public-ingress.socket`).
+  Never expose 8080 publicly. Both listeners share one `Front` and one handler: a limit of one
+  listener alone would double what a client may use.
 - **No auth bypass**, not even in tests: tests use a test CA and real certificates (`testpki`
   `CA.Stated` for a certificate that states paths). Missing anchors stop the start.
 - **A service is judged by its own certificate alone** (qits-5263): a certificate that states nothing,

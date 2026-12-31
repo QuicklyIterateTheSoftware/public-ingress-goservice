@@ -1,5 +1,5 @@
-# Additions to the go-service archetype: cross-compile static Linux binaries for
-# standalone systemd hosts (public-153 / qits-5995) alongside the Docker image.
+# Additions to the go-library archetype: cross-compile static Linux binaries and
+# generate the daemon SBOM for standalone public-endpoint hosts (public-155 / qits-6061).
 build:
   - name: build daemons
     after: build and test

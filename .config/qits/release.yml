@@ -1,13 +1,13 @@
-# How this repository releases: the packaged go-service recipe (qits-ci-service
-# ci/src/main/resources/release-archetypes/go-service.yml). QA vets and tests every module and
-# builds the image; a release pushes the image with its SBOM.
-archetype: go-service
+# How this repository releases: the go-library recipe (qits-release-service
+# internal/archetypes/files/go-library.yml) with signed standalone Linux daemon artifacts
+# (public-155 / qits-6061). QA vets and tests every module and cross-compiles the daemon binaries
+# (.config/qits/release-steps.yml); a release exports the multi-arch binaries and their SBOM via
+# BuildKit (docker/Dockerfile targets `binary` and `sbom`) and signs them with Ed25519. No Docker
+# image is built or published.
+archetype: go-library
 
-# An image is always qits/<application>, whatever its project is.
-# Standalone Linux binaries are published alongside the Docker image during the
-# qits-5995 transition from Swarm to systemd.
+# Signed standalone Linux daemon binaries for public-endpoint hosts (public-155 / qits-6061).
 artifacts:
-  - { type: docker, name: qits/public-ingress, sbom: .sbom/sbom.json }
   - { type: daemon, name: public-ingress-linux-amd64, path: out/amd64, sbom: .sbom/daemon/sbom.json }
   - { type: daemon, name: public-ingress-linux-arm64, path: out/arm64, sbom: .sbom/daemon/sbom.json }
 

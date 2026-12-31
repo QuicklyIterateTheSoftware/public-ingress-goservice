@@ -1,20 +1,22 @@
-# public-ingress: one static Go binary on UBI minimal.
+# public-ingress: multi-arch static Go daemon binaries and SBOM (public-155 / qits-6061).
 #
-# Build from the repository root:
+# Export the standalone Linux binaries (`--target binary`) or SBOM (`--target sbom`) from the
+# repository root:
 #
-#     docker build -f docker/Dockerfile --build-arg QITS_DOMAIN=<domain> \
+#     docker build -f docker/Dockerfile --target binary --output out \
+#       --build-arg QITS_DOMAIN=<domain> \
 #       --secret id=qits-client-id,src=<file> --secret id=qits-client-secret,src=<file> .
 #
 # MODULES COME THROUGH THE PLATFORM, never from proxy.golang.org: GOPROXY is the platform
-# registry's hosted modules, then registry.qits's cache of proxy.golang.org, then off. The go-service
-# recipe passes GOPROXY and GONOSUMDB as build args; without them both are derived from
-# QITS_DOMAIN. Both hosts are gated: the RUN that downloads turns the two secrets into a netrc
-# (login = id, password = secret). go.mod and go.sum are copied first, so the download is a cached
-# layer until they change, and the build runs with GOPROXY=off.
+# registry's hosted modules, then registry.qits's cache of proxy.golang.org, then off. Without
+# GOPROXY and GONOSUMDB build args, both are derived from QITS_DOMAIN. Both hosts are gated: the
+# RUN that downloads turns the two secrets into a netrc (login = id, password = secret). go.mod and
+# go.sum are copied first, so the download is a cached layer until they change, and the build runs
+# with GOPROXY=off.
 
 ARG QITS_DOMAIN=wohlben.eu
 
-# --- build: the static binary -----------------------------------------------------------------
+# --- build: download modules and prepare source -------------------------------------------------
 FROM registry.qits.${QITS_DOMAIN}/hub/library/golang:1.27 AS build
 ARG QITS_DOMAIN
 ARG GOPROXY
@@ -40,9 +42,8 @@ RUN --mount=type=secret,id=qits-client-id \
     rm -f /tmp/qits-netrc; \
     exit "$status"
 COPY . .
-RUN GOPROXY=off go build -trimpath -ldflags '-s -w' -o /out/public-ingress .
 
-# --- standalone daemons, a file per architecture (public-153 / qits-5995) -----------------------
+# --- standalone daemons, a file per architecture (public-153 / qits-5995 / public-155) ----------
 FROM build AS daemon
 # The version: the build argument, or the file that the release writes (.config/qits/release-steps.yml).
 ARG QITS_VERSION
@@ -61,33 +62,3 @@ COPY --from=daemon /daemon /
 
 FROM scratch AS sbom
 COPY .sbom/daemon/sbom.json /sbom.json
-
-# --- runtime ------------------------------------------------------------------------------------
-FROM registry.qits.${QITS_DOMAIN}/redhat/ubi9/ubi-minimal:9.6
-WORKDIR /work
-
-# curl-minimal is already in the image, for the deployer's health check.
-# Owned by root and not writable by the service's user 1001 or group 0.
-COPY --from=build --chown=0:0 --chmod=0755 /out/public-ingress /work/public-ingress
-
-# 8443: public TLS and the registration of claiming services, as the public port 8443 (the only one
-# published). 8444: the same as the public port 443; nothing is published on it yet (qits-5347).
-# 8080: health, for the container's own health check.
-EXPOSE 8080 8443 8444
-# NET_ADMIN ONLY FOR THE FIRST MOMENT, AND ONLY FOR THIS BINARY (qits-3523): the image runs as
-# 1001:0, and the binary's file capability gives it NET_ADMIN at start (the deployment grants it
-# with `cap_add: NET_ADMIN`; without it the binary does not start). It installs nftables rules in
-# its own network namespace that block every new outbound connection, checks them, drops every
-# capability, sets no_new_privs and executes itself again, now with nothing. It refuses to start if
-# any step fails, and refuses to run as root. Every other process in the container (the health
-# check's curl, any exec) runs as 1001 with no capability. See the README, "No connection out".
-RUN setcap cap_net_admin+ep /work/public-ingress
-# GROUP 0: the deployer mounts the certificate files as root:root, mode 0440, and the service reads
-# them again as they rotate. Group 0 grants no capability, and nothing in the image is writable by
-# group 0 alone. The service refuses to run as the root USER.
-USER 1001:0
-
-# CLIENT ADDRESSES: the deployment publishes in host mode only (`publish_mode: host` in
-# .config/qits/deployments.yml), so every client shows its own address and the per-address caps
-# and rates act. deployment_test.go keeps it so.
-ENTRYPOINT ["/work/public-ingress"]
